@@ -112,9 +112,11 @@ at 5. Cross-market `EXCHANGE` spreads are only a fallback when no export→impor
 
 The engine publishes to the protoAgent event bus (ADR 0039) under the `spacetraders.`
 namespace — fire-and-forget, never control flow. The Fleet dashboard subscribes over the
-iframe event bridge for live refresh (with a slow poll fallback), the console rail dot
-lights for free when the view is hidden, and other plugins (a Discord ops feed, a
-portfolio watcher) can subscribe `spacetraders.#` without importing this plugin.
+iframe event bridge for live refresh — with a `since` high-water mark (protoAgent #1640),
+so a reopened dashboard replays what it missed and the 60s poll survives only as a
+fallback for pre-#1640 hosts (it's disarmed the first time an event carries `seq`). The
+console rail dot lights for free when the view is hidden, and other plugins (a Discord
+ops feed, a portfolio watcher) can subscribe `spacetraders.#` without importing this plugin.
 
 Payload contracts (until manifest-typed event schemas land — protoAgent
 [#1636](https://github.com/protoLabsAI/protoAgent/issues/1636)):

@@ -456,19 +456,32 @@ function render(d){
     <div class="log">${ap.log.map(l=>l.replace(/</g,'&lt;')).join("\n")}</div></div>`:''}
   `;
 }
-// LIVE refresh (ADR 0039): subscribe to this plugin's bus topics over the host's
-// iframe event bridge — any spacetraders.* event (trade, window close, engine
-// start/stop, reset recovery) debounce-refreshes /state, so the dashboard moves
-// when the fleet does. The poll stays as a SLOW fallback (60s) for hosts without
-// the bridge (standalone page / older host) and for drift between events.
+// LIVE refresh (ADR 0039, extended by host #1640): subscribe to this plugin's bus
+// topics over the host's iframe event bridge — any spacetraders.* event (trade,
+// window close, engine start/stop, reset recovery) debounce-refreshes /state, so the
+// dashboard moves when the fleet does. We subscribe with `since` = our stored
+// high-water mark (sessionStorage is same-origin, so it survives the host's
+// hide→unmount→reopen cycle): a reopened dashboard immediately learns whether
+// anything happened while it was hidden — replayed events fold into the same
+// debounced refresh, no full-state guesswork. The 60s poll exists ONLY for hosts
+// that predate #1640 (their events carry no `seq`) and standalone pages; the first
+// seq'd event proves this host replays, so the poll is disarmed for good.
 let refreshTimer = null;
 function scheduleRefresh(){          // debounce: a burst of trades = one refresh
   if (refreshTimer) return;
   refreshTimer = setTimeout(()=>{ refreshTimer = null; poll(); }, 1200);
 }
+let pollTimer = null;
+const SEQ_KEY = "spacetraders.dashboard.seq";
 window.addEventListener("message", (e)=>{
   const m = e.data || {};
-  if (m.type === "protoagent:event" && String(m.topic||"").startsWith("spacetraders.")) scheduleRefresh();
+  if (m.type !== "protoagent:event" || !String(m.topic||"").startsWith("spacetraders.")) return;
+  if (typeof m.seq === "number") {
+    try { sessionStorage.setItem(SEQ_KEY, String(m.seq)); } catch(err) {}
+    // A #1640 host: replay-on-subscribe covers hidden/reopen drift — drop the poll.
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  }
+  scheduleRefresh();
 });
 // Boot ONCE, on whichever fires first: the handshake (normal — the bearer arrives
 // with protoagent:init, so the gated /state poll authenticates), or a short timer
@@ -476,9 +489,11 @@ window.addEventListener("message", (e)=>{
 let booted = false;
 function boot(){
   if (booted) return; booted = true;
-  try { window.parent.postMessage({type:"protoagent:subscribe", patterns:["spacetraders.#"]}, "*"); }
+  let since = 0;
+  try { since = Number(sessionStorage.getItem(SEQ_KEY) || 0) || 0; } catch(err) {}
+  try { window.parent.postMessage({type:"protoagent:subscribe", patterns:["spacetraders.#"], since: since}, "*"); }
   catch(e) {}
-  poll(); setInterval(poll, 60000);
+  poll(); pollTimer = setInterval(poll, 60000);
 }
 kit.initPluginView(boot);
 setTimeout(boot, 800);

@@ -204,7 +204,7 @@ goal verifiers):
 | [#1637](https://github.com/protoLabsAI/protoAgent/issues/1637) | testkit `FakeRegistry` missing `register_chat_command` | v1.8 register smoke (silent hasattr-skip) |
 | [#1638](https://github.com/protoLabsAI/protoAgent/issues/1638) | `sdk.list_watches` / `clear_watch` (spec removal leaks zombie watches) | v1.8 `arm_all` reconcile |
 | [#1639](https://github.com/protoLabsAI/protoAgent/issues/1639) | background jobs ignore subagent tool fences (role guidance only) | v2.0 explorer campaigns |
-| [#1640](https://github.com/protoLabsAI/protoAgent/issues/1640) | iframe event bridge: replay-on-subscribe + hidden delivery | v1.7 dashboard (drops the 60s poll) |
+| [#1640](https://github.com/protoLabsAI/protoAgent/issues/1640) | iframe event bridge: replay-on-subscribe + hidden delivery | v1.7 dashboard (drops the 60s poll) — ✅ landed (protoAgent #1662); adopted in v2.2 |
 | [#1641](https://github.com/protoLabsAI/protoAgent/issues/1641) | documented verifier `ctx` contract (invoker identity) | v1.8 per-watch high-water marks |
 | [#1642](https://github.com/protoLabsAI/protoAgent/issues/1642) | plugin-owned recurring jobs + uninstall cleanup | the strategist's daily tick |
 
