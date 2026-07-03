@@ -193,6 +193,69 @@ def best_margin_pct(routes: list[dict]) -> float:
     return round(best, 1)
 
 
+def _margin_pct(r: dict) -> float:
+    buy = r.get("buy_price") or 0
+    return round(100.0 * (r.get("profit_per_unit") or 0) / buy, 1) if buy > 0 else 0.0
+
+
+# Re-trip floor: a margin move under this many points on the same route is market
+# noise, not a new opportunity — the agent already judged that route once.
+OPPORTUNITY_RETRIP_PTS = 10.0
+
+
+def fresh_opportunity(routes: list[dict], assigned_keys: set, last_trip: dict | None,
+                      min_margin_pct: float) -> tuple:
+    """(met, detail, evidence, trip_record|None) for st-opportunity.
+
+    'Fresh' means what the spec always promised: a route the plan is NOT already
+    working — the live suite tripped every window on the fleet's own assigned routes
+    (margins sit 70%+ for hours), burning an identical evaluation turn per window.
+    Hysteresis on top: the SAME fresh route only re-trips after a material margin move
+    (>= OPPORTUNITY_RETRIP_PTS), so a persistent standout is judged once, not hourly.
+    ``last_trip`` is the persisted {"key": [good, buy, sell], "margin_pct": x} of the
+    previous trip; ``trip_record`` is the replacement to persist when met."""
+    best, best_key = None, None
+    for r in routes:
+        key = (r.get("good"), r.get("buy_at"), r.get("sell_at"))
+        if key in assigned_keys:
+            continue
+        pct = _margin_pct(r)
+        if pct >= min_margin_pct and (best is None or pct > best):
+            best, best_key = pct, key
+    if best is None:
+        return False, f"no unassigned route over {min_margin_pct}%", "", None
+    prev_key = tuple((last_trip or {}).get("key") or ()) or None
+    prev_pct = float((last_trip or {}).get("margin_pct") or 0.0)
+    if prev_key == best_key and best < prev_pct + OPPORTUNITY_RETRIP_PTS:
+        return (False, f"fresh best {best}% on {best_key[0]} already tripped at {prev_pct}%",
+                f"{best}%", None)
+    return (True, f"fresh route {best_key[0]} {best_key[1]}->{best_key[2]} at {best}% "
+            f"(floor {min_margin_pct}%)", f"{best}%",
+            {"key": list(best_key), "margin_pct": best})
+
+
+def flatline_evidence(worth: int, engine_running: bool, now: float) -> str:
+    """st-flatline stall evidence. While the engine runs: the ~2k worth bucket (sub-noise
+    drift reads as unchanged — that IS the flatline signal). While it's STOPPED: a
+    per-minute stamp, so the evidence keeps CHANGING and the stall streak never builds —
+    a stopped engine is st-engine-stopped's case, and the flatline prompt ('running but
+    producing nothing') was firing false diagnoses all night on a stopped fleet."""
+    if engine_running:
+        return worth_bucket(worth)
+    return f"engine stopped @{int(now // 60)}"
+
+
+def flatline_reflex_due(state: dict, now: float, cooldown_s: float = 2700.0) -> tuple:
+    """(due, new_state) — rate-limit the flatline diagnosis reflex. The host may tick
+    watches far faster than interval_s (protoAgent #1753 collapsed 'stall = ~90 min
+    quiet' to ~6 min: 39 spurious diagnosis turns in a day), so the reflex carries its
+    own wall-clock floor: fire at most once per ``cooldown_s`` regardless of tick rate."""
+    last = state.get("flatline_last_fired")
+    if last is not None and now - float(last) < cooldown_s:
+        return False, state
+    return True, {**state, "flatline_last_fired": now}
+
+
 # ── the suite: specs + arming ───────────────────────────────────────────────────────
 
 # NOTE: st-flatline's min is unreachable BY DESIGN — that watch never *meets*; it exists

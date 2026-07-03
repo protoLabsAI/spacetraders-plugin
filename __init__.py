@@ -114,8 +114,13 @@ def register(registry) -> None:
                 return VerifyResult(False, f"could not read agent/fleet: {e}", "")
             worth = watches.net_worth(agent.get("credits", 0), ships)
             want = int((spec.get("args") or {}).get("min", 0))
-            return VerifyResult(worth >= want, f"net worth {worth:,} / {want:,}",
-                                watches.worth_bucket(worth))
+            import time as _t
+
+            from . import fleet
+            running = bool(fleet.ops_status().get("running"))
+            return VerifyResult(worth >= want, f"net worth {worth:,} / {want:,}"
+                                + ("" if running else " (engine stopped)"),
+                                watches.flatline_evidence(worth, running, _t.time()))
 
         registry.register_goal_verifier("spacetraders:net_worth", _verify_net_worth)
 
@@ -200,9 +205,22 @@ def register(registry) -> None:
                 return VerifyResult(False, "no ships — no system to scan", "")
             system = ships[0]["nav"]["systemSymbol"]
             routes = analysis.rank_routes(prices.price_map(system))
-            best = watches.best_margin_pct(routes)
             want = float((spec.get("args") or {}).get("min_margin_pct", 15.0))
-            return VerifyResult(best >= want, f"best fresh margin {best}% vs {want}%", f"{best}%")
+            # 'Fresh' = not already worked by the plan, and not the route the last trip
+            # already asked the agent to judge — the naive best-margin check re-tripped
+            # every window on the fleet's own routes (an identical eval turn per window).
+            from . import plan as _plan
+            pst = _plan.load_state()
+            assigned = {_plan._route_key(a.get("route")) for a in (pst.get("ships") or {}).values()
+                        if a.get("route")}
+            assigned.add(_plan._route_key(pst.get("active")))
+            wst = watches.load_state()
+            met, detail, evidence, trip = watches.fresh_opportunity(
+                routes, assigned, wst.get("opportunity_last_trip"), want)
+            if met and trip:
+                wst["opportunity_last_trip"] = trip
+                watches.save_state(wst)
+            return VerifyResult(met, detail, evidence)
 
         registry.register_goal_verifier("spacetraders:opportunity", _verify_opportunity)
 
@@ -366,9 +384,18 @@ def register(registry) -> None:
                                        f"({getattr(watch, 'last_evidence', '?')})")
             if getattr(watch, "id", "") == "st-flatline":
                 try:
+                    import time as _t
+
                     from graph.sdk import run_in_session
 
                     from . import watches
+                    # Wall-clock floor on the reflex: the host may tick watches far
+                    # faster than interval_s (#1753 — 39 diagnosis turns in one day).
+                    st = watches.load_state()
+                    due, st = watches.flatline_reflex_due(st, _t.time())
+                    if not due:
+                        return
+                    watches.save_state(st)
                     run_in_session(watches.ACTIVITY_SESSION, watches.FLATLINE_STALL_PROMPT,
                                    job_id="spacetraders-flatline")
                 except Exception:  # noqa: BLE001
