@@ -428,8 +428,9 @@ def register(registry) -> None:
         # with ZERO watches armed — st-engine-stopped dead in exactly the state it
         # exists to catch (the idle-hour incident). Surfaces start after the watch
         # controller is up (server lifespan vs agent_init), and arm_all() degrades to
-        # a logged no-op if it isn't. (FakeRegistry keeps only surface NAMES, so this
-        # wiring isn't reachable from the register() smoke — same gap as chat commands.)
+        # a logged no-op if it isn't. (FakeRegistry keeps only surface NAMES —
+        # protoAgent#1729 — so the register() smoke captures this callable through a
+        # subclass to keep the arming wiring asserted.)
         from . import watches
         watches.arm_all()
         log.info("[spacetraders] fleet-engine surface ready (autopilot starts on demand; "

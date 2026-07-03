@@ -7,8 +7,10 @@ test-connection route), crew subagents, and the toolset. Plus the two verifiers 
 logic spans an API call + persisted state (drawdown, reset_detected), run end-to-end
 against a faked client.
 
-Note: FakeRegistry doesn't yet mirror ``register_chat_command`` — the plugin's
-``hasattr`` guard makes that a silent skip here (gap filed upstream).
+Note: FakeRegistry keeps only surface NAMES — ``register_surface`` drops the
+start/stop callables (protoAgent#1729), so the fleet surface's lifecycle wiring is
+asserted here through a local capturing subclass until the upstream mirror lands
+(the same route ``register_chat_command`` took before protoAgent#1637 closed it).
 """
 
 from __future__ import annotations
@@ -63,6 +65,34 @@ def test_register_contributes_the_full_set(reg):
     assert prefixes.count(None) == 1
     assert "/api/plugins/spacetraders" in prefixes
     assert "" in prefixes
+
+
+class _SurfaceCapturingRegistry(testkit.FakeRegistry):
+    """FakeRegistry.register_surface drops the start/stop callables (protoAgent#1729),
+    so without this capture the arm-at-host-start wiring would ship green even with the
+    ``arm_all()`` call deleted — verified by exactly that mutation. Delete once the
+    upstream mirror captures the callables."""
+
+    def register_surface(self, start, stop=None, name=None, reload=None) -> None:
+        super().register_surface(start, stop=stop, name=name, reload=reload)
+        self.surface_specs = getattr(self, "surface_specs", {})
+        self.surface_specs[name] = (start, stop)
+
+
+def test_fleet_surface_start_arms_the_tripwires(pkg, monkeypatch):
+    import importlib
+
+    r = _SurfaceCapturingRegistry({"token": "", "account_token": "", "call_sign": "", "faction": ""})
+    pkg.register(r)
+    start, _stop = r.surface_specs["spacetraders-fleet"]
+
+    # A host restart while the engine is stopped must re-arm the suite: the host keeps
+    # watches in memory only, and st-engine-stopped exists for exactly that state.
+    watches = importlib.import_module(f"{pkg.__name__}.watches")
+    armed = []
+    monkeypatch.setattr(watches, "arm_all", lambda *a, **kw: armed.append(True) or {})
+    asyncio.run(start())
+    assert armed == [True]
 
 
 def _fake_call(responses: dict):
