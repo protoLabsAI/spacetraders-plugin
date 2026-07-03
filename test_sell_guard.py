@@ -17,7 +17,9 @@ market spins) — where 'earn' is THIS ship's sell receipts, never the fleet-glo
 treasury the rest of the fleet moves concurrently — and never sell/recover at all
 when the sell market was never reached; the buyer scan behind the jettison proof
 walks EVERY marketplace page (one page 'proved' no buyer while the importer sat on
-page 2) — plus the assignment-time picker preferring markets that buy the yield,
+page 2) AND fails loud when any single market GET was lost (a skipped importer's
+clean sell=[] was the same false proof one level down) — plus the assignment-time
+picker preferring markets that buy the yield,
 with 'buys' meaning imports∪exchange at assignment AND reroute time alike.
 """
 
@@ -765,6 +767,74 @@ def test_good_markets_page_cap_reads_as_unproven_not_as_no_buyer(mods, monkeypat
         asyncio.run(fleet.T._good_markets("X1-FX92", "COPPER_ORE"))
 
     assert market_gets == []                                 # bailed before burning 240 GETs
+
+
+def test_good_markets_market_get_failure_reads_as_unproven_not_as_no_buyer(mods, monkeypatch):
+    """The page-cap hole one level down: every waypoint page arrives, but the sole
+    importer's own market GET fails (an exhausted-retries 429 — the scan is the
+    engine's burstiest call pattern on the fleet's shared budget). Silently skipping
+    that market returned a CLEAN sell=[] that was cached as jettison proof for the
+    whole window — the scan must raise when ANY market went unread."""
+    fleet, client = mods
+
+    async def call(method, path, **kw):
+        if path.endswith("/waypoints"):
+            return [{"symbol": BAD_MKT}, {"symbol": BUYER}]
+        if path.rsplit("/", 2)[-2] == BUYER:
+            raise client.SpaceTradersError("[429] rate limited — gave up after retries")
+        return FUEL_ONLY
+
+    monkeypatch.setattr(fleet.T, "call", call)
+
+    with pytest.raises(client.SpaceTradersError):
+        asyncio.run(fleet.T._good_markets("X1-FX92", "COPPER_ORE"))
+
+
+class ScanGapGame(FakeGame):
+    """FakeGame whose BUYER market GET fails exactly once — the truncated-scan shape:
+    waypoint pages complete, one per-market read lost to a transient."""
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.buyer_gets = 0
+
+    async def call(self, method, path, **kw):
+        if path.endswith("/waypoints"):
+            self.calls.append((method, path))
+            return [{"symbol": BAD_MKT}, {"symbol": BUYER}]
+        if path.endswith("/market") and path.rsplit("/", 2)[-2] == BUYER:
+            self.buyer_gets += 1
+            if self.buyer_gets == 1:
+                raise self.err("[429] rate limited — gave up after retries")
+        return await super().call(method, path, **kw)
+
+
+def test_transient_market_get_inside_the_scan_spares_the_haul_then_recovers(mods, monkeypatch):
+    """End to end against the REAL T._good_markets (no scan seam): run 1's buyer scan
+    loses the sole importer's market GET to a one-off 429, so the scan is unproven —
+    nothing may be jettisoned or cached as proof — and run 2's retried scan finds the
+    buyer and the side-trip recovers the whole haul."""
+    fleet, client = mods
+    game = ScanGapGame({"COPPER_ORE": 15}, {BAD_MKT: FUEL_ONLY, BUYER: ORE_BUYER},
+                       err=client.SpaceTradersError)
+    monkeypatch.setattr(fleet.C, "call", game.call)
+    monkeypatch.setattr(fleet.T, "call", game.call)      # _good_markets calls tools.call
+
+    async def travel(sym, dest, *, max_hops=12, log=None):
+        game.wp = dest
+        return True
+
+    it = iter((0.0, 1.0, 100.0))
+    monkeypatch.setattr(fleet, "travel_to", travel)
+    monkeypatch.setattr(fleet, "_now", lambda: next(it, 100.0))
+
+    res = asyncio.run(fleet._mining_loop(SHIP, 10.0, AST, BAD_MKT))
+
+    assert res.startswith("2 mining run(s)")
+    assert game.jettisons == []                          # a truncated scan never destroys
+    assert game.sells == [(BUYER, "COPPER_ORE", 15)]     # run 2 recovered the whole haul
+    scans = [p for m, p in game.calls if p.endswith("/waypoints")]
+    assert len(scans) == 2                               # failed scan NOT cached — retried once
 
 
 # ── assignment-time: pick a sell market that BUYS the yield ─────────────────────────

@@ -573,8 +573,9 @@ async def _reroute_or_jettison(sym: str, market: str, refused: dict, *,
     at most ONE side-trip per window to the nearest market buying the biggest refused
     stack. A good whose scan PROVED no buyer anywhere is jettisoned — a hold of
     unsellable ore blocks every future extract, so freeing it beats hoarding it. A
-    good with a known buyer, or an unproven scan (a transient waypoints-page failure
-    is not evidence — it retries next run), rides along in the hold instead; the
+    good with a known buyer, or an unproven scan (a transient failure anywhere in it
+    — a waypoints page OR a single market GET — is not evidence; it retries next
+    run), rides along in the hold instead; the
     loop's zero-progress strike-out bounds the window if held goods wedge it shut.
     Only ``refused`` goods are recovery candidates: a good the market LISTS is a sale
     deferred, not a sale denied — the same gate applies AT the side-trip market, so a

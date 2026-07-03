@@ -817,23 +817,33 @@ async def _good_markets(system: str, good: str) -> tuple:
     destroys cargo on it, so a one-page scan in a >20-marketplace system would
     'prove' absence while the only importer sat on page 2. A scan the page cap may
     have cut short raises instead of returning — possibly-incomplete is unproven,
-    and every caller already treats an error that way."""
+    and every caller already treats an error that way. The SAME hole exists one
+    level down: a per-market GET that fails (this scan is the engine's burstiest
+    call pattern on the fleet's one shared rate budget, so an exhausted-retries 429
+    is the live norm, and the failed market can be the sole importer) must not be
+    silently dropped — a clean return with markets missing is the empty-side lie
+    again, so ANY skipped market fails the whole scan loud."""
     want = good.upper()
     wps = await _all_waypoints(system, {"traits": "MARKETPLACE"})
     if len(wps) >= _WP_PAGES * 20:
         raise SpaceTradersError(f"marketplace scan for {want} hit the {_WP_PAGES}-page "
                                 f"cap — absence of a buyer can't be proven")
-    buy, sell = [], []
+    buy, sell, skipped = [], [], 0
     for w in wps:
         try:
             m = await call("GET", f"/systems/{system}/waypoints/{w['symbol']}/market")
         except SpaceTradersError:
+            skipped += 1    # listings UNKNOWN, not empty — tallied, judged after the loop
             continue
         exch = {g["symbol"] for g in m.get("exchange", [])}
         if want in {g["symbol"] for g in m.get("exports", [])} | exch:
             buy.append(w["symbol"])
         if want in {g["symbol"] for g in m.get("imports", [])} | exch:
             sell.append(w["symbol"])
+    if skipped:
+        raise SpaceTradersError(f"market scan for {want} skipped {skipped} of "
+                                f"{len(wps)} marketplace(s) (GET failed) — absence "
+                                f"of a buyer can't be proven")
     return buy, sell
 
 

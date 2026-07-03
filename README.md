@@ -86,8 +86,9 @@ fleet by role, all guarded against loss:
   the sell stop is **validated both ways**: assignment prefers a market that actually
   *buys* ore (imports or exchange), and at the dock only goods the market trades are
   offered — every refused good gets a buyer-existence scan covering **every marketplace
-  page** in the system (cached per window; a possibly-truncated scan counts as unproven,
-  never as "no buyer"), one side-trip to an in-system buyer recovers what it can, and
+  page** in the system (cached per window; a possibly-truncated scan — a cut-short page
+  walk *or* a single unreadable market — counts as unproven, never as "no buyer"), one
+  side-trip to an in-system buyer recovers what it can, and
   **jettison fires only on a scan-proven no-buyer good** (a known buyer or an unproven
   scan holds the good in the hold instead — "reroute budget spent" never destroys
   sellable cargo); the stop only
