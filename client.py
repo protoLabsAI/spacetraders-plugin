@@ -67,14 +67,22 @@ def path_template(path: str) -> str:
     return _ID_SEGMENT.sub(lambda m: f"/{m.group(1)}/{{{_SINGULAR[m.group(1)]}}}", path)
 
 
-def record_api_error(method: str, path: str, status: int, ts: float | None = None) -> None:
+def record_api_error(method: str, path: str, status: int, ts: float | None = None,
+                     params: dict | None = None) -> None:
     """Tally one error response. Drops 429s (backoff pressure, not a defect signal)
-    and never raises — a broken tally must not break the call path."""
+    and never raises — a broken tally must not break the call path.
+
+    Each entry also keeps the CONCRETE request (path + query) as a sample: the template
+    is the aggregation key, but the smoking gun of the precedent incident was a query
+    param (``?traits=FUEL_STATION``) — invisible in the template, so without the sample
+    the tripwire could say *which* endpoint fails but never *how* it was called."""
     if status == 429:
         return
     try:
+        q = "&".join(f"{k}={params[k]}" for k in sorted(params)) if params else ""
+        sample = f"{method.upper()} {path}{'?' + q if q else ''}"[:140]
         _API_ERRORS.append((ts if ts is not None else time.time(),
-                            f"{method.upper()} {path_template(path)}", int(status)))
+                            f"{method.upper()} {path_template(path)}", int(status), sample))
     except Exception:  # noqa: BLE001
         pass
 
@@ -84,10 +92,30 @@ def api_error_stats(window_s: float = 1800.0, now: float | None = None) -> dict[
     what the st-api-errors verifier reads. ``now`` is injectable for tests."""
     cutoff = (now if now is not None else time.time()) - window_s
     stats: dict[tuple[str, int], int] = {}
-    for ts, endpoint, status in list(_API_ERRORS):   # snapshot: appends never race the scan
+    for ts, endpoint, status, _sample in list(_API_ERRORS):   # snapshot: appends never race the scan
         if ts >= cutoff:
             stats[(endpoint, status)] = stats.get((endpoint, status), 0) + 1
     return stats
+
+
+def api_error_samples(window_s: float = 1800.0, now: float | None = None) -> dict[tuple[str, int], str]:
+    """Latest concrete failing request per (endpoint template, status) inside the window.
+    Pairs with :func:`api_error_stats`: the counts say an endpoint keeps failing, the
+    sample says exactly how it was called — what the trip prompt means by 'capture the
+    exact request'."""
+    cutoff = (now if now is not None else time.time()) - window_s
+    samples: dict[tuple[str, int], str] = {}
+    for ts, endpoint, status, sample in list(_API_ERRORS):
+        if ts >= cutoff and sample:
+            samples[(endpoint, status)] = sample   # deque is append-ordered: last write wins
+    return samples
+
+
+def clear_api_errors() -> None:
+    """Drop the tally — called on universe-reset recovery: the dead token's 401 wall is
+    the OLD epoch's story, and letting it ride would trip st-api-errors for up to a full
+    window AFTER the fresh token already fixed it."""
+    _API_ERRORS.clear()
 
 
 class SpaceTradersError(Exception):
@@ -276,7 +304,7 @@ async def call(
                 await asyncio.sleep(float(resp.headers.get("Retry-After", "1")) + 0.2)
                 continue
             if not resp.is_success:
-                record_api_error(method, path, resp.status_code)
+                record_api_error(method, path, resp.status_code, params=params)
             try:
                 body = resp.json()
             except ValueError:

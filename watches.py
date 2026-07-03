@@ -22,7 +22,10 @@ Pure predicate helpers live here (host-free tests, like roles.py); the async ver
 closures that wrap them with ``client.call`` + ``VerifyResult`` are registered in
 ``__init__.py``. ``arm_all()`` (re)creates the suite idempotently — stable watch ids
 mean re-arming REPLACES rather than duplicates, and a met (finished) watch comes back
-on the next engine start or window close.
+on the next host start, engine start, or window close. Host start matters most: the
+host keeps watches in memory only, so without it a restart while the engine is down
+would leave ZERO tripwires armed — st-engine-stopped dead in exactly the state it
+exists to catch.
 
 State (high-water mark, known reset epoch) persists next to the knobs/plan files in
 the agent-scoped config dir — until protoAgent #1632 (metric timeseries) gives
@@ -147,16 +150,21 @@ def worth_bucket(worth: int, step: int = 2_000) -> str:
     return f"~{(int(worth) // step) * step:,} cr"
 
 
-def api_errors_met(stats: dict, min_count: int) -> tuple[bool, str]:
+def api_errors_met(stats: dict, min_count: int, samples: dict | None = None) -> tuple[bool, str]:
     """(met?, detail). ``stats`` is client.api_error_stats() output — (endpoint template,
     status) → count inside the window. Met when ANY single pair crosses ``min_count``:
     one endpoint failing the SAME way over and over is a request-shape bug (precedent:
     157×422 on ?traits=FUEL_STATION), while the same total spread across endpoints is
-    ambient flake — so pairs never pool."""
+    ambient flake — so pairs never pool. ``samples`` (client.api_error_samples()) puts
+    the last CONCRETE request in the detail — the trip must hand the agent the exact
+    call, because the defect usually hides in the query string the template drops."""
     if not stats:
         return (False, "no API errors in the window")
     (endpoint, status), n = max(stats.items(), key=lambda kv: kv[1])
     detail = f"{n}x HTTP {status} on {endpoint}"
+    sample = (samples or {}).get((endpoint, status), "")
+    if sample:
+        detail += f" — last: {sample}"
     return (n >= int(min_count), detail if n >= int(min_count)
             else f"worst: {detail} (floor {min_count})")
 
@@ -274,12 +282,14 @@ WATCH_SPECS: list[dict] = [
         "interval_s": 600,
         "run_prompt": (
             "TRIPWIRE st-api-errors: one endpoint racked up repeated non-429 errors inside the "
-            "window. Diagnose from the tally detail + the engine log (st_report). This smells "
-            "like a REQUEST-SHAPE BUG in the plugin, not the API flaking — precedent: 157x 422 "
-            "on ?traits=FUEL_STATION (a waypoint TYPE sent as a trait), silent for weeks. "
-            "Capture the exact failing request (endpoint, params, status), write a lesson "
-            "(memory_ingest) so the shape is never retried blind, and if it IS a plugin defect "
-            "say so explicitly so the operator ships a fix."
+            "window — the trip detail names the endpoint AND the last concrete request. First "
+            "rule out auth: 401s piling up across endpoints mean a dead token (universe reset "
+            "— the st-reset playbook / st_recover_token), NOT a bad request. Otherwise this "
+            "smells like a REQUEST-SHAPE BUG in the plugin, not the API flaking — precedent: "
+            "157x 422 on ?traits=FUEL_STATION (a waypoint TYPE sent as a trait), silent for "
+            "weeks. Diagnose from the tally detail + the engine log (st_report), write a "
+            "lesson (memory_ingest) quoting the exact request so the shape is never retried "
+            "blind, and if it IS a plugin defect say so explicitly so the operator ships a fix."
         ),
     },
 ]
@@ -294,7 +304,10 @@ FLATLINE_STALL_PROMPT = (
 
 def arm_all(session: str = ACTIVITY_SESSION) -> dict:
     """(Re)arm the tripwire suite — idempotent: stable ids REPLACE prior watches (a met
-    one comes back armed). Called at engine start and window close. Returns a summary."""
+    one comes back armed). Called at host (surface) start, engine start, and window
+    close — host start included because watches don't survive a restart, and the suite
+    must be up while the engine is DOWN (that's st-engine-stopped's whole job).
+    Returns a summary."""
     try:
         from graph.sdk import create_watch
     except Exception:  # noqa: BLE001 — host-free: nothing to arm against

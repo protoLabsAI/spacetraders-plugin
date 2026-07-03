@@ -254,8 +254,10 @@ def register(registry) -> None:
 
             from . import client, watches
             args = spec.get("args") or {}
-            stats = client.api_error_stats(float(args.get("window_s", 1800.0)))
-            met, detail = watches.api_errors_met(stats, int(args.get("min_count", 10)))
+            window_s = float(args.get("window_s", 1800.0))
+            met, detail = watches.api_errors_met(
+                client.api_error_stats(window_s), int(args.get("min_count", 10)),
+                client.api_error_samples(window_s))   # detail carries the last concrete request
             return VerifyResult(met, detail, detail)
 
         registry.register_goal_verifier("spacetraders:api_errors", _verify_api_errors)
@@ -387,9 +389,11 @@ def register(registry) -> None:
         watches.arm_all()
 
     def _epoch_clear(_payload) -> None:
-        from . import watches
+        from . import client, watches
         watches.clear_epoch_state()
-        log.info("[spacetraders] universe reset — epoch state (high-water mark) cleared")
+        client.clear_api_errors()   # the dead token's 401 wall must not trip st-api-errors
+        log.info("[spacetraders] universe reset — epoch state (high-water mark, "
+                 "API error tally) cleared")
 
     async def _synthesize(payload) -> None:
         # v1.9: every lesson_every-th window, distill ground truth into ONE durable
@@ -419,7 +423,17 @@ def register(registry) -> None:
     from . import fleet
 
     async def _fleet_surface_start() -> None:
-        log.info("[spacetraders] fleet-engine surface ready (autopilot starts on demand)")
+        # Arm the tripwires HERE, not only at engine start: the host keeps watches in
+        # memory only, so a restart while the engine is stopped would otherwise boot
+        # with ZERO watches armed — st-engine-stopped dead in exactly the state it
+        # exists to catch (the idle-hour incident). Surfaces start after the watch
+        # controller is up (server lifespan vs agent_init), and arm_all() degrades to
+        # a logged no-op if it isn't. (FakeRegistry keeps only surface NAMES, so this
+        # wiring isn't reachable from the register() smoke — same gap as chat commands.)
+        from . import watches
+        watches.arm_all()
+        log.info("[spacetraders] fleet-engine surface ready (autopilot starts on demand; "
+                 "tripwires armed)")
 
     async def _fleet_surface_stop() -> None:
         try:

@@ -157,12 +157,41 @@ def test_tally_is_bounded():
     assert len(C._API_ERRORS) == 512
 
 
+def test_sample_keeps_the_concrete_request_the_template_drops():
+    # The 157×422's smoking gun was a QUERY PARAM (?traits=FUEL_STATION) — the template
+    # aggregates it away, so the sample must carry it or the trip can't name the bug.
+    C._API_ERRORS.clear()
+    C.record_api_error("GET", "/systems/X1-AB/waypoints", 422, ts=1.0,
+                       params={"traits": "FUEL_STATION", "page": 2})
+    C.record_api_error("GET", "/systems/X1-CD/waypoints", 422, ts=2.0,
+                       params={"traits": "FUEL_STATION"})
+    assert C.api_error_samples(window_s=60.0, now=3.0) == {
+        ("GET /systems/{system}/waypoints", 422):
+            "GET /systems/X1-CD/waypoints?traits=FUEL_STATION"}   # latest concrete call wins
+
+
+def test_clear_api_errors_drops_the_old_epochs_tally():
+    # Reset recovery clears the tally: the dead token's 401 wall must not keep tripping
+    # st-api-errors for a full window after the fresh token already fixed it.
+    C._API_ERRORS.clear()
+    C.record_api_error("GET", "/my/agent", 401, ts=1.0)
+    C.clear_api_errors()
+    assert C.api_error_stats(window_s=60.0, now=2.0) == {}
+
+
 # ── api_errors_met ───────────────────────────────────────────────────────────────────
 
 def test_api_errors_met_at_the_floor_names_the_endpoint():
     met, detail = W.api_errors_met({("GET /systems/{system}/waypoints", 422): 10}, 10)
     assert met is True
     assert "422" in detail and "{system}" in detail
+
+
+def test_api_errors_met_quotes_the_last_concrete_sample():
+    key = ("GET /systems/{system}/waypoints", 422)
+    met, detail = W.api_errors_met(
+        {key: 10}, 10, {key: "GET /systems/X1-AB/waypoints?traits=FUEL_STATION"})
+    assert met is True and "traits=FUEL_STATION" in detail
 
 
 def test_api_errors_below_floor_and_empty_do_not_trip():

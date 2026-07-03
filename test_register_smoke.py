@@ -149,12 +149,28 @@ def test_api_errors_verifier_reads_the_client_tally(pkg, reg):
     client = importlib.import_module(f"{pkg.__name__}.client")
     client._API_ERRORS.clear()
     for _ in range(10):
-        client.record_api_error("GET", "/systems/X1-AB/waypoints", 422)
+        client.record_api_error("GET", "/systems/X1-AB/waypoints", 422,
+                                params={"traits": "FUEL_STATION"})
     res = asyncio.run(reg.verifiers["spacetraders:api_errors"](
         {"args": {"min_count": 10, "window_s": 1800.0}}, None))
     client._API_ERRORS.clear()                       # don't leak tallies into sibling tests
     assert res.met is True
     assert "422" in res.reason and "{system}" in res.reason
+    # the trip detail must quote the CONCRETE request — the query param IS the bug
+    assert "traits=FUEL_STATION" in res.reason
+
+
+def test_reset_recovered_clears_the_api_error_tally(pkg, reg, tmp_path, monkeypatch):
+    import importlib
+
+    watches = importlib.import_module(f"{pkg.__name__}.watches")
+    client = importlib.import_module(f"{pkg.__name__}.client")
+    monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "state.json")
+    client._API_ERRORS.clear()
+    client.record_api_error("GET", "/my/agent", 401)   # the dead token's 401 wall
+    for handler in reg.handlers["spacetraders.reset_recovered"]:
+        handler({})
+    assert client.api_error_stats() == {}
 
 
 def test_verifier_api_failure_is_a_readable_miss(reg, pkg, monkeypatch):
