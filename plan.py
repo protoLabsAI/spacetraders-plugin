@@ -55,7 +55,9 @@ def reconcile(prev: dict | None, partition: dict, ranked: list, *, route_strikes
         ``contract_strikes``; at ``contract_strikeouts`` the lead is DEMOTED to a plain trade
         route — one no other hauler is carrying in, so the demotion can't bounce a hauler
         off its route — for ``contract_cooldown`` windows, then re-pinned to contract with a clean
-        slate. The flag is consumed here (never carried into the returned plan), so one
+        slate. Only an EXPLICIT non-struck report clears the count; an ABSENT flag (the
+        window errored/was killed before the engine's report seam ran) holds it unchanged.
+        The flag is consumed here (never carried into the returned plan), so one
         struck window counts exactly once. This is the fix for the pinned-idle lead: an
         unworkable contract slot used to idle the fleet's best hauler EVERY window;
       * each other trader KEEPS its prior route while that route is still in ``ranked``;
@@ -70,7 +72,13 @@ def reconcile(prev: dict | None, partition: dict, ranked: list, *, route_strikes
     ``{"ships": {sym: assignment}, "active": route|None}``; no I/O.
     """
     prev_ships = (prev or {}).get("ships", {}) if isinstance(prev, dict) else {}
-    struck = bool(prev.get("contract_struck")) if isinstance(prev, dict) else False
+    # Tri-state, NOT bool: True/False is the engine's explicit report (the seam always
+    # stamps one when the window reaches it); None means NO report was written — the
+    # window errored or was killed before ``report_contract_window`` ran. Absent must
+    # stay distinguishable from an explicit False: an errored window fulfilled nothing,
+    # so folding it into "success" would clear strikes on every API hiccup.
+    _flag = prev.get("contract_struck") if isinstance(prev, dict) else None
+    struck = None if _flag is None else bool(_flag)
     ranked = ranked or []
     by_key = {_route_key(r): r for r in ranked}
     new: dict[str, dict] = {}
@@ -101,9 +109,16 @@ def reconcile(prev: dict | None, partition: dict, ranked: list, *, route_strikes
                     cstrikes = 0            # cooldown served → clean slate, re-pin contract
             else:
                 if pa.get("role") == "contract":
-                    # A successful (or merely slow) contract window clears the count — only
-                    # unworkable strikeouts accumulate toward demotion.
-                    cstrikes = cstrikes + 1 if struck else 0
+                    if struck is True:
+                        cstrikes += 1
+                    elif struck is False:
+                        # A successful (or merely slow) contract window clears the count —
+                        # only the engine's EXPLICIT non-struck report does. An absent flag
+                        # (errored/killed window — the seam never ran) HOLDS the count:
+                        # such a window fulfilled nothing, and clearing on it would let
+                        # intermittent API errors postpone demotion indefinitely — the
+                        # pinned-idle lead this demotion exists to break.
+                        cstrikes = 0
                 if cstrikes >= contract_strikeouts:
                     cooldown = contract_cooldown   # demote — first window of the cooldown
             if cooldown == 0:

@@ -121,9 +121,33 @@ def test_successful_contract_window_clears_the_strikeout_count():
     prev = {"ships": {"LEAD": {"role": "contract", "route": None, "station": None,
                                "strikes": 0, "since": 2,
                                "contract_strikes": 1, "contract_cooldown": 0}}}
-    pl = plan.reconcile(prev, _partition(traders=["LEAD"]), [R1])   # no struck flag → success
+    # success = the engine's EXPLICIT struck=False report (the seam always writes one when
+    # the window completes) — a merely ABSENT flag is an errored window, covered below
+    pl = plan.reconcile(plan.note_contract_struck(prev, False), _partition(traders=["LEAD"]), [R1])
     assert pl["ships"]["LEAD"]["role"] == "contract"
     assert pl["ships"]["LEAD"]["contract_strikes"] == 0
+
+
+def test_errored_window_without_report_holds_the_strikeout_count():
+    # The seam (fleet._contract_then_trade → plan.report_contract_window) only stamps the
+    # flag when the window survives to the report — a window where _contract_loop raised
+    # (API error envelope, network retries exhausted) or the process was stall-killed
+    # writes NOTHING. That absent flag must HOLD the count, not clear it: those windows
+    # fulfilled nothing, and treating them as successes let alternating struck/errored
+    # windows ping-pong the count 1→0 forever, postponing demotion indefinitely in exactly
+    # the dead-contract environment the demotion exists for.
+    part = _partition(traders=["LEAD", "H1"])
+    p1 = plan.reconcile(plan.note_contract_struck(plan.reconcile({}, part, [R1, R2]), True),
+                        part, [R1, R2])
+    assert p1["ships"]["LEAD"]["contract_strikes"] == 1
+    # window 2 errored before the report → no flag on the loaded plan → count held
+    p2 = plan.reconcile(p1, part, [R1, R2])
+    assert p2["ships"]["LEAD"]["role"] == "contract"
+    assert p2["ships"]["LEAD"]["contract_strikes"] == 1
+    # window 3 struck again → threshold (2) reached across the error gap → demotion fires
+    p3 = plan.reconcile(plan.note_contract_struck(p2, True), part, [R1, R2])
+    assert p3["ships"]["LEAD"]["role"] == "trade"
+    assert p3["ships"]["LEAD"]["contract_cooldown"] == 4
 
 
 def test_cooldown_counts_down_then_repromotes_with_clean_slate():
