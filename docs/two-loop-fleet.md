@@ -93,6 +93,17 @@ The deterministic layer absorbs the proven patterns so the agent isn't firefight
   cooldown-bound and self-depressing — a zero-capital opener, not a scaling lever).
 - **Fuel-safety + stall recovery** — auto-refuel, DRIFT escape for a near-empty ship, and a
   watchdog that breaks frozen-log stalls and recovers from resets.
+- **No idle contract lead** — the lead trader works contracts, but an unworkable window
+  (un-sourceable good, DRIFT-only delivery, none on offer) falls back to trade for the
+  remainder on the best route no other hauler holds, and `plan.reconcile` demotes a lead
+  that strikes out `contract_strikeouts` windows running (nothing fulfilled) to trade for
+  a `contract_cooldown`-window cooldown before re-pinning `contract` — the engine reports
+  each contract window's outcome into the plan (`plan.report_contract_window`), the seam
+  reconcile consumes. The report is tri-state: only an explicit non-struck report clears
+  the count — a window that errored/was killed before the seam ran writes no report and
+  holds the count unchanged, so intermittent API errors can't wipe accumulated strikes
+  and postpone the demotion. Live failure this fixes: an 83-min-DRIFT-only DRUGS contract
+  pinned the fleet's only hauler idle every window until a human unpinned it over A2A.
 
 ## OODA wiring (making it self-driving)
 

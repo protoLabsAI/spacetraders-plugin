@@ -55,6 +55,10 @@ KNOBS = (
     .define("mining", True, help="mining-capable hulls mine (off = every hold trades)")
     .define("route_strikes", 2, lo=1,
             help="windows a hauler holds a route after it drops out of the fresh ranking")
+    .define("contract_strikeouts", 2, lo=1,
+            help="struck-out contract windows (nothing fulfilled) before the lead is demoted to trade")
+    .define("contract_cooldown", 4, lo=1,
+            help="windows a demoted contract lead trades before it re-pins contract")
     .define("strategist_cadence_min", 1440, lo=15,
             help="OODA tick cadence target (min) — daily by default; the strategist steers slowly")
     .define("lesson_every", 4, lo=0,
