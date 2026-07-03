@@ -267,3 +267,49 @@ def test_watch_ids_are_unique_so_arm_all_stays_idempotent():
     ids = [s["watch_id"] for s in W.WATCH_SPECS]
     assert len(ids) == len(set(ids))
     assert {"st-engine-stopped", "st-api-errors"} <= set(ids)
+
+
+# ── v2.4.2: opportunity freshness/hysteresis + flatline defenses (live-audit fixes) ──
+
+R_FRESH = {"good": "FUEL", "buy_at": "A", "sell_at": "B", "buy_price": 100, "profit_per_unit": 80}
+R_WORKED = {"good": "IRON", "buy_at": "C", "sell_at": "D", "buy_price": 100, "profit_per_unit": 160}
+
+
+def test_opportunity_ignores_routes_the_plan_already_works():
+    # The live suite tripped every window on the fleet's own 77-159% routes.
+    met, detail, _, _ = W.fresh_opportunity(
+        [R_WORKED], {("IRON", "C", "D")}, None, 15.0)
+    assert not met and "no unassigned route" in detail
+
+
+def test_opportunity_trips_on_an_unassigned_route_and_records_it():
+    met, detail, evidence, trip = W.fresh_opportunity(
+        [R_WORKED, R_FRESH], {("IRON", "C", "D")}, None, 15.0)
+    assert met and "FUEL" in detail and evidence == "80.0%"
+    assert trip == {"key": ["FUEL", "A", "B"], "margin_pct": 80.0}
+
+
+def test_opportunity_same_route_needs_a_material_margin_move_to_retrip():
+    last = {"key": ["FUEL", "A", "B"], "margin_pct": 80.0}
+    met, detail, _, _ = W.fresh_opportunity([R_FRESH], set(), last, 15.0)
+    assert not met and "already tripped" in detail
+    jumped = dict(R_FRESH, profit_per_unit=95)          # 95% >= 80 + RETRIP_PTS
+    met, _, _, trip = W.fresh_opportunity([jumped], set(), last, 15.0)
+    assert met and trip["margin_pct"] == 95.0
+
+
+def test_flatline_evidence_freezes_while_running_and_moves_while_stopped():
+    # Running: sub-2k drift stays in one bucket (that IS the flatline signal).
+    assert W.flatline_evidence(100_500, True, 0) == W.flatline_evidence(101_900, True, 600)
+    # Stopped: evidence changes minute to minute, so the stall streak never builds —
+    # a stopped engine is st-engine-stopped's case, not a false "flatline".
+    assert W.flatline_evidence(100_500, False, 0) != W.flatline_evidence(100_500, False, 60)
+
+
+def test_flatline_reflex_rate_limited_by_wall_clock():
+    due, st = W.flatline_reflex_due({}, 1000.0)
+    assert due and st["flatline_last_fired"] == 1000.0
+    due, _ = W.flatline_reflex_due(st, 1000.0 + 120)     # host fast-tick re-stall
+    assert not due
+    due, st2 = W.flatline_reflex_due(st, 1000.0 + 2701)
+    assert due and st2["flatline_last_fired"] == 3701.0
