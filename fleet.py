@@ -1174,9 +1174,14 @@ async def report() -> dict:
     # (or the report would show "contract" for a ship the engine dispatched to trade) and
     # SAY so: the live pinned-idle lead went unnoticed for hours because no telemetry
     # surfaced the contract slot's state, and demotion is a policy event ORIENT must see.
+    # Only a REAL demotion, though: a demoted lead always carries contract_cooldown >= 1,
+    # while a plain hauler's entry is role "trade" with no contract keys — without the
+    # cooldown guard, re-pinning ships mid-window (the incident's manual workflow) would
+    # make the report fabricate a demotion for whichever hauler just became traders[0].
     from . import plan as _plan
     for sym, a in (_plan.load().get("ships") or {}).items():
-        if label.get(sym) == "contract" and a.get("role") == "trade":
+        if (label.get(sym) == "contract" and a.get("role") == "trade"
+                and a.get("contract_cooldown", 0) > 0):
             label[sym] = "trader"
             hints.append(f"contract lead {sym} demoted after strikeouts — trading "
                          f"{a.get('contract_cooldown', 0)} more window(s) before re-pinning contract")
