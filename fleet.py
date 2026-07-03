@@ -501,15 +501,119 @@ async def _contract_loop(sym: str, deadline: float, claimed: set, lock, *, log=N
     return f"completed {n} contract(s)"
 
 
-async def _sell_all_here(sym: str, *, log=None) -> int:
-    """Sell every cargo good the current docked market will buy. Returns credits."""
+def _traded_symbols(m: dict) -> set:
+    """Every good a market lists (live ``tradeGoods`` when a ship is present, plus the
+    static import/export/exchange lists) — a sell of anything else is a guaranteed 400."""
+    return {g["symbol"] for k in ("tradeGoods", "imports", "exports", "exchange")
+            for g in m.get(k) or []}
+
+
+async def _sell_all_here(sym: str, *, log=None) -> tuple:
+    """Sell every cargo good the current docked market actually TRADES, and report what
+    it would not take. The market's trade list is checked FIRST — a sell for an unlisted
+    good is a guaranteed 400, and a full hold of them replays it every run (the CE5C
+    trap: 28 straight rejected sells at a market that didn't buy the ore). Returns
+    ``(credits_earned, {good: units_still_held})`` so the caller can reroute/jettison
+    the leftovers; a per-good failure logs and moves on — an engine job must never
+    crash the ops loop. An unreadable market skips the pre-check (attempt everything)
+    rather than blocking the sale outright."""
     s = await _ship(sym)
-    earned = 0
+    wp = s["nav"]["waypointSymbol"]
+    try:
+        m = await C.call("GET", f"/systems/{T._system_of(wp)}/waypoints/{wp}/market")
+        traded = _traded_symbols(m)
+    except C.SpaceTradersError:
+        traded = None
+    earned, unsold = 0, {}
     for it in list(s["cargo"]["inventory"]):
-        before = await _credits()
-        await _sell(sym, it["symbol"], it["units"], log=log)   # chunked to the market limit
-        earned += await _credits() - before
-    return earned
+        good, units = it["symbol"], it["units"]
+        if traded is not None and good not in traded:
+            unsold[good] = units
+            if log:
+                log(f"{sym}: {wp} doesn't trade {good} — skipping sell ({units} held)")
+            continue
+        try:
+            before = await _credits()
+            await _sell(sym, good, units, log=log)   # chunked to the market limit
+            earned += await _credits() - before
+            left = await _held(sym, good)
+        except C.SpaceTradersError as e:
+            left = units          # can't confirm a sale → count the stack as still held
+            if log:
+                log(f"{sym}: sell {good} failed — {e}")
+        if left > 0:
+            unsold[good] = left
+    return earned, unsold
+
+
+async def _reroute_or_jettison(sym: str, market: str, unsold: dict, *,
+                               allow_reroute: bool, log=None) -> tuple:
+    """Bounded recovery when the assigned sell market refused goods (the CE5C trap):
+    ONE reroute to the nearest in-system market that BUYS them (T._good_markets — the
+    same seam the contract sourceability guard trusts); if none exists, or the window's
+    reroute is spent, JETTISON — a hold of unsellable ore blocks every future extract,
+    so freeing it beats hoarding it. Returns ``(extra_credits, new_market | None, ok)``;
+    ok=False ⇒ even jettison failed, and the caller bails out for the window exactly
+    like the extract-rejection guard — never an unbounded retry storm."""
+    extra, new_market = 0, None
+    if allow_reroute:
+        system = T._system_of(market)
+        # Biggest stack first — the one reroute should recover the most cargo it can.
+        for good in sorted(unsold, key=unsold.get, reverse=True):
+            try:
+                _, sellers = await T._good_markets(system, good)   # importers pay for it
+            except C.SpaceTradersError:
+                continue
+            sellers = [w for w in sellers if w != market]
+            if not sellers:
+                continue
+            target = sellers[0]
+            if len(sellers) > 1:               # nearest buyer — don't cross the system for it
+                try:
+                    dists = [(await T._distance(system, market, w), w) for w in sellers]
+                    target = min(dists)[1]
+                except C.SpaceTradersError:
+                    pass
+            if log:
+                log(f"{sym}: {market} won't buy {good} — rerouting to {target} (buys it)")
+            if await travel_to(sym, target, log=log):
+                try:
+                    await C.call("POST", f"/my/ships/{sym}/dock")
+                    extra, unsold = await _sell_all_here(sym, log=log)
+                    new_market = target
+                except C.SpaceTradersError as e:
+                    if log:
+                        log(f"{sym}: reroute sell at {target} failed — {e}")
+            break                              # ONE attempt, win or lose — bounded
+    ok = True
+    for good in list(unsold):
+        left = await _held(sym, good)
+        if left <= 0:
+            continue
+        try:
+            await C.call("POST", f"/my/ships/{sym}/jettison",
+                         json={"symbol": good, "units": left})
+            if log:
+                log(f"{sym}: jettisoned {left}×{good} — no reachable market buys it "
+                    f"(freeing the hold so extraction can continue)")
+        except C.SpaceTradersError as e:
+            ok = False
+            if log:
+                log(f"{sym}: couldn't jettison {good} ({e})")
+    return extra, new_market, ok
+
+
+async def _sell_stop(sym: str, market: str, *, allow_reroute: bool, log=None) -> tuple:
+    """Dock + sell the haul at ``market``; if goods came back unsold, run the bounded
+    recovery. Shared by the mining and siphon loops (identical trap, identical fix).
+    Returns ``(credits, new_market | None, ok)``."""
+    await C.call("POST", f"/my/ships/{sym}/dock")
+    earned, unsold = await _sell_all_here(sym, log=log)
+    if not unsold:
+        return earned, None, True
+    extra, new_market, ok = await _reroute_or_jettison(sym, market, unsold,
+                                                       allow_reroute=allow_reroute, log=log)
+    return earned + extra, new_market, ok
 
 
 async def _mining_loop(sym: str, deadline: float, asteroid: str, market: str, *, log=None) -> str:
@@ -518,12 +622,16 @@ async def _mining_loop(sym: str, deadline: float, asteroid: str, market: str, *,
     Guarded so an impossible job can't spam the rate budget: a ship with no mining mount
     (a pin can force a laser-less hull here), a failed travel to the rock, or an extract the
     API rejects all bail out cleanly instead of re-extracting wherever the ship sits — that
-    was the J58 case (a pinned light-hauler 'extracting' at a marketplace, looping on 3001)."""
+    was the J58 case (a pinned light-hauler 'extracting' at a marketplace, looping on 3001).
+    The SELL side is guarded too (the CE5C trap — a market that doesn't buy the ore left the
+    hold full, so extraction skipped and the loop replayed sell-400s until the deadline):
+    unsold goods get ONE reroute to a buying market, else a jettison, else a clean bail."""
     if not R.can_mine(await _ship(sym)):
         if log:
             log(f"{sym}: no mining mount — can't mine (pin a mining-capable ship instead)")
         return f"{sym} has no mining laser — skipped mining"
     runs, earned = 0, 0
+    rerouted = False   # one sell-reroute per window — bounded recovery, not a wander
     while _now() < deadline:
         if not await travel_to(sym, asteroid, log=log):   # never extract unless we REACHED the rock
             if log:
@@ -541,8 +649,15 @@ async def _mining_loop(sym: str, deadline: float, asteroid: str, market: str, *,
                     log(f"{sym}: extract rejected ({out.strip()[:60]}) — stopping mining")
                 return f"{sym} can't extract at {asteroid}: {out.strip()[:80]}"
         await travel_to(sym, market, log=log)
-        await C.call("POST", f"/my/ships/{sym}/dock")
-        earned += await _sell_all_here(sym, log=log)
+        got, new_market, ok = await _sell_stop(sym, market, allow_reroute=not rerouted, log=log)
+        earned += got
+        if new_market:
+            # The assigned market refused the haul and the reroute found a buyer — sell
+            # THERE for the rest of the window instead of re-tripping the trap each run.
+            market, rerouted = new_market, True
+        if not ok:
+            return (f"{sym} stuck with unsellable cargo at {market} — stopping mining "
+                    f"({runs} run(s), +{earned:,} cr)")
         runs += 1
         if log:
             log(f"{sym}: mining run {runs} done (+{earned:,} cr total)")
@@ -551,13 +666,14 @@ async def _mining_loop(sym: str, deadline: float, asteroid: str, market: str, *,
 
 async def _siphon_loop(sym: str, deadline: float, giant: str, market: str, *, log=None) -> str:
     """A siphon ship: fill the hold at a gas giant, sell at a market, repeat. Guarded exactly
-    like _mining_loop — no gas-siphon mount, an unreachable giant, or a rejected siphon all bail
-    cleanly instead of spamming the rate budget."""
+    like _mining_loop — no gas-siphon mount, an unreachable giant, a rejected siphon, or an
+    unsellable haul (the CE5C trap) all bail/recover cleanly instead of spamming the rate budget."""
     if not R.can_siphon(await _ship(sym)):
         if log:
             log(f"{sym}: no gas-siphon mount — can't siphon (pin a siphon-capable ship instead)")
         return f"{sym} has no gas siphon — skipped siphoning"
     runs, earned = 0, 0
+    rerouted = False   # one sell-reroute per window — bounded recovery, not a wander
     while _now() < deadline:
         if not await travel_to(sym, giant, log=log):
             if log:
@@ -573,8 +689,13 @@ async def _siphon_loop(sym: str, deadline: float, giant: str, market: str, *, lo
                     log(f"{sym}: siphon rejected ({out.strip()[:60]}) — stopping siphon")
                 return f"{sym} can't siphon at {giant}: {out.strip()[:80]}"
         await travel_to(sym, market, log=log)
-        await C.call("POST", f"/my/ships/{sym}/dock")
-        earned += await _sell_all_here(sym, log=log)
+        got, new_market, ok = await _sell_stop(sym, market, allow_reroute=not rerouted, log=log)
+        earned += got
+        if new_market:
+            market, rerouted = new_market, True
+        if not ok:
+            return (f"{sym} stuck with unsellable cargo at {market} — stopping siphon "
+                    f"({runs} run(s), +{earned:,} cr)")
         runs += 1
         if log:
             log(f"{sym}: siphon run {runs} done (+{earned:,} cr total)")
@@ -778,11 +899,37 @@ def _d2(a: dict, b: dict) -> int:
     return (a.get("x", 0) - b.get("x", 0)) ** 2 + (a.get("y", 0) - b.get("y", 0)) ** 2
 
 
+# What extraction can yield — the sell half of a mining/siphon assignment must BUY at least
+# one of these (imports/exchange) or the loop's sell stop rejects the whole haul (the CE5C
+# trap survives at runtime, but the right sell target avoids the detour entirely).
+_ORE_GOODS = {"IRON_ORE", "COPPER_ORE", "ALUMINUM_ORE", "SILICON_CRYSTALS", "QUARTZ_SAND",
+              "ICE_WATER", "AMMONIA_ICE", "PRECIOUS_STONES", "DIAMONDS"}
+_GAS_GOODS = {"HYDROCARBON", "LIQUID_HYDROGEN", "LIQUID_NITROGEN"}
+
+
+async def _markets_buying(system: str, markets: list, goods: set) -> list:
+    """The subset of ``markets`` whose imports/exchange intersect ``goods`` — readable with
+    no ship present, so assignment can check BEFORE dispatching a miner. Falls back to ALL
+    of them when none qualifies: a nearest-market pick plus the runtime sell guard beats
+    stranding every extractor on a scan gap."""
+    buying = []
+    for w in markets:
+        try:
+            m = await C.call("GET", f"/systems/{system}/waypoints/{w['symbol']}/market")
+        except C.SpaceTradersError:
+            continue
+        if {g["symbol"] for k in ("imports", "exchange") for g in m.get(k) or []} & goods:
+            buying.append(w)
+    return buying or markets
+
+
 async def _mining_targets(system: str) -> list:
     """Mineable (asteroid, sell-market) pairs in ``system``, ranked by SHORTEST extract→sell
     round trip first — so the engine mines the most CENTRAL asteroids (near the markets =
     near the system core = reachable without a marathon DRIFT), not an arbitrary ``asteroids[0]``
     that a low-fuel drone can't get to (which, with the travel drift-cap, left miners idle).
+    Sell markets are drawn from those that actually BUY ore (_markets_buying) — pairing a
+    miner with a market that won't take its yield is the CE5C trap.
 
     Returns a list so the autopilot can SPREAD several miners across different asteroids/markets
     instead of piling them all on one rock + one buyer (which craters that ore's price). Empty
@@ -806,9 +953,10 @@ async def _mining_targets(system: str) -> list:
         return []
     if not markets:
         return []
+    pool = await _markets_buying(system, markets, _ORE_GOODS)
     pairs = []
     for ast in asteroids:
-        mkt = min(markets, key=lambda w: _d2(w, ast))
+        mkt = min(pool, key=lambda w: _d2(w, ast))
         pairs.append((ast["symbol"], mkt["symbol"], _d2(ast, mkt)))
     pairs.sort(key=lambda p: p[2])                       # shortest round trip / most central first
     return [(a, m) for a, m, _ in pairs[:4]]
@@ -816,7 +964,8 @@ async def _mining_targets(system: str) -> list:
 
 async def _siphon_targets(system: str) -> list:
     """Gas-giant (siphon, sell-market) pairs in ``system``, ranked by shortest round trip —
-    same shape as ``_mining_targets`` but for GAS_GIANT waypoints. Empty ⇒ no gas giant/market."""
+    same shape as ``_mining_targets`` but for GAS_GIANT waypoints (and gas goods for the
+    buys-the-yield check). Empty ⇒ no gas giant/market."""
     try:
         giants = await C.call("GET", f"/systems/{system}/waypoints",
                               params={"type": "GAS_GIANT", "limit": 20})
@@ -826,9 +975,10 @@ async def _siphon_targets(system: str) -> list:
         return []
     if not giants or not markets:
         return []
+    pool = await _markets_buying(system, markets, _GAS_GOODS)
     pairs = []
     for gg in giants:
-        mkt = min(markets, key=lambda w: _d2(w, gg))
+        mkt = min(pool, key=lambda w: _d2(w, gg))
         pairs.append((gg["symbol"], mkt["symbol"], _d2(gg, mkt)))
     pairs.sort(key=lambda p: p[2])
     return [(g, m) for g, m, _ in pairs[:4]]

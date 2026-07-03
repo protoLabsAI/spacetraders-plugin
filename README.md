@@ -83,6 +83,10 @@ fleet by role, all guarded against loss:
   the fleet's best hauler never idles on a dead contract slot;
 - **ships with a mining laser MINE** the nearest asteroid and sell the ore — the engine
   classifies each ship by its mounts, so a mining drone digs instead of being mis-cast;
+  the sell stop is **validated both ways**: assignment prefers a market that actually
+  *buys* ore, and at the dock only goods the market trades are offered — an unsellable
+  haul gets one reroute to an in-system buyer, else a jettison, else a clean stop for
+  the window (never a loop of rejected sells against a market that won't buy);
 - **every other cargo ship runs the best profitable TRADE route** — the scaling lever,
   each independent + spread-guarded, **re-evaluated as markets saturate**, with built-in
   **saturation damping** (≈ one `tradeVolume`/visit, glutted importers skipped, haulers
