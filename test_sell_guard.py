@@ -43,13 +43,16 @@ class FakeGame:
     good the current market doesn't list raise (the live 400), and a hard call budget
     turns any regression back into an unbounded loop into a test FAILURE, not a hang."""
 
-    def __init__(self, cargo: dict, markets: dict, *, err, jettison_fails=False):
+    def __init__(self, cargo: dict, markets: dict, *, err, jettison_fails=False,
+                 sell_cap=None):
         self.wp = AST
         self.cargo = dict(cargo)
         self.markets = markets
         self.credits = 10_000
         self.err = err                      # the client's SpaceTradersError class
         self.jettison_fails = jettison_fails
+        self.sell_cap = sell_cap            # total units the market will absorb, then [4604]
+        self.sold_total = 0
         self.calls: list = []               # every (method, path) — the bounded-work assert
         self.sells: list = []               # (waypoint, good, units) actually accepted
         self.jettisons: list = []           # (good, units)
@@ -81,7 +84,10 @@ class FakeGame:
             good, units = kw["json"]["symbol"], kw["json"]["units"]
             if good not in self._traded(self.wp):
                 raise self.err(f"[400] Market {self.wp} does not trade {good}")
+            if self.sell_cap is not None and self.sold_total + units > self.sell_cap:
+                raise self.err(f"[4604] insufficient demand for {good}")
             take = min(units, self.cargo.get(good, 0))
+            self.sold_total += take
             self.cargo[good] = self.cargo.get(good, 0) - take
             self.credits += take * 50
             self.sells.append((self.wp, good, take))
@@ -106,9 +112,11 @@ class FakeGame:
 
 def _wire(fleet, monkeypatch, game, *, sellers=(), clock=(0.0, 100.0)):
     """Patch the engine's seams: the shared client call, teleporting travel (records the
-    itinerary), the window clock, and the T._good_markets seam the reroute reuses."""
+    itinerary), the window clock, and the T._good_markets seam the reroute reuses (each
+    scan recorded on ``game.scans`` — the reroute-budget asserts count them)."""
     monkeypatch.setattr(fleet.C, "call", game.call)
     dests: list = []
+    game.scans = []
 
     async def travel(sym, dest, *, max_hops=12, log=None):
         dests.append(dest)
@@ -116,6 +124,7 @@ def _wire(fleet, monkeypatch, game, *, sellers=(), clock=(0.0, 100.0)):
         return True
 
     async def good_markets(system, good):
+        game.scans.append(good)
         return [], list(sellers)
 
     it = iter(clock)
@@ -123,6 +132,17 @@ def _wire(fleet, monkeypatch, game, *, sellers=(), clock=(0.0, 100.0)):
     monkeypatch.setattr(fleet, "_now", lambda: next(it, clock[-1]))
     monkeypatch.setattr(fleet.T, "_good_markets", good_markets)
     return dests
+
+
+class Extractor:
+    """st_extract stand-in that refills the hold — lets a test drive MULTIPLE mining runs."""
+
+    def __init__(self, game, good, units):
+        self.game, self.good, self.units = game, good, units
+
+    async def ainvoke(self, args):
+        self.game.cargo[self.good] = self.units
+        return f"extracted {self.units}×{self.good}"
 
 
 # ── _sell_all_here: validate against the market's trade list ────────────────────────
@@ -143,6 +163,25 @@ def test_sell_all_here_skips_untraded_goods_and_reports_unsold(mods, monkeypatch
     assert earned == 250
     sell_posts = [p for m, p in game.calls if m == "POST" and p.endswith("/sell")]
     assert len(sell_posts) == 1                              # zero 400s fired for COPPER_ORE
+
+
+def test_sell_all_here_reports_partial_leftover_when_demand_runs_out(mods, monkeypatch):
+    """Market volume limits: the good IS traded, but the market stops absorbing it partway
+    through the chunked sell. The leftover must come back as unsold — the recovery path
+    treats it exactly like an untraded good instead of replaying the failing sell."""
+    fleet, client = mods
+    mkt = {"tradeGoods": [{"symbol": "COPPER_ORE", "tradeVolume": 5}],
+           "imports": [{"symbol": "COPPER_ORE"}], "exports": [], "exchange": []}
+    game = FakeGame({"COPPER_ORE": 15}, {BAD_MKT: mkt},
+                    err=client.SpaceTradersError, sell_cap=10)
+    game.wp = BAD_MKT
+    monkeypatch.setattr(fleet.C, "call", game.call)
+
+    earned, unsold = asyncio.run(fleet._sell_all_here(SHIP))
+
+    assert unsold == {"COPPER_ORE": 5}                       # the stuck tail, reported
+    assert earned == 500                                     # the 10 that DID sell are booked
+    assert [(g, u) for _, g, u in game.sells] == [("COPPER_ORE", 5), ("COPPER_ORE", 5)]
 
 
 # ── the mining loop's bounded recovery ───────────────────────────────────────────────
@@ -173,6 +212,26 @@ def test_mining_loop_jettisons_when_no_in_system_buyer(mods, monkeypatch):
     assert game.sells == []
     assert dests == [AST, BAD_MKT]                           # no pointless reroute travel
     assert res.startswith("1 mining run(s)")
+    # The destroyed cargo lands in the DecisionLog — the tail the window's lesson
+    # synthesis distills, so the KB learns the trap (market×good), not just the log.
+    assert any(d.get("action") == "sell-guard" and "jettisoned" in d.get("detail", "")
+               for d in fleet.decisions())
+
+
+def test_no_buyer_scan_happens_once_per_window_not_every_run(mods, monkeypatch):
+    """The reroute budget is spent by the ATTEMPT: with no in-system buyer, run 2 must
+    jettison straight away, not re-run the full T._good_markets market scan (~a page of
+    GETs per good) on every mining run — that re-scan IS a rate-budget leak."""
+    fleet, client = mods
+    game = FakeGame({"COPPER_ORE": 15}, {BAD_MKT: FUEL_ONLY}, err=client.SpaceTradersError)
+    _wire(fleet, monkeypatch, game, sellers=[], clock=(0.0, 1.0, 5.0, 100.0))
+    monkeypatch.setattr(fleet.T, "st_extract", Extractor(game, "COPPER_ORE", 15))
+
+    res = asyncio.run(fleet._mining_loop(SHIP, 10.0, AST, BAD_MKT))
+
+    assert res.startswith("2 mining run(s)")
+    assert game.jettisons == [("COPPER_ORE", 15), ("COPPER_ORE", 15)]
+    assert game.scans == ["COPPER_ORE"]                      # scanned in run 1 ONLY
 
 
 def test_mining_loop_bails_cleanly_when_even_jettison_fails(mods, monkeypatch):
