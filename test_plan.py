@@ -109,15 +109,18 @@ def test_lead_demoted_to_trade_after_two_strikeouts():
     # strikeout 2: threshold hit → demoted to a REAL trade route with the cooldown armed
     p2 = plan.reconcile(plan.note_contract_struck(p1, True), part, [R1, R2])
     lead = p2["ships"]["LEAD"]
-    assert lead["role"] == "trade" and lead["cooldown"] == 4
+    assert lead["role"] == "trade" and lead["contract_cooldown"] == 4
     assert lead["route"] is not None                       # trades, not idles
-    # the demoted lead joins the diversify pool — H1 still gets a distinct route
-    assert lead["route"] != p2["ships"]["H1"]["route"]
+    # the demotion must not STEAL a route: the lead is reconciled first, but H1 keeps the
+    # route it already holds and the lead takes the next one (no position churn)
+    assert p2["ships"]["H1"]["route"] == p1["ships"]["H1"]["route"] == R1
+    assert lead["route"] == R2
 
 
 def test_successful_contract_window_clears_the_strikeout_count():
     prev = {"ships": {"LEAD": {"role": "contract", "route": None, "station": None,
-                               "strikes": 0, "since": 2, "contract_strikes": 1, "cooldown": 0}}}
+                               "strikes": 0, "since": 2,
+                               "contract_strikes": 1, "contract_cooldown": 0}}}
     pl = plan.reconcile(prev, _partition(traders=["LEAD"]), [R1])   # no struck flag → success
     assert pl["ships"]["LEAD"]["role"] == "contract"
     assert pl["ships"]["LEAD"]["contract_strikes"] == 0
@@ -126,11 +129,12 @@ def test_successful_contract_window_clears_the_strikeout_count():
 def test_cooldown_counts_down_then_repromotes_with_clean_slate():
     part = _partition(traders=["LEAD"])
     pl = {"ships": {"LEAD": {"role": "trade", "route": R1, "station": None,
-                             "strikes": 0, "since": 0, "contract_strikes": 2, "cooldown": 4}}}
+                             "strikes": 0, "since": 0,
+                             "contract_strikes": 2, "contract_cooldown": 4}}}
     seen = []
     for _ in range(3):
         pl = plan.reconcile(pl, part, [R1])
-        seen.append((pl["ships"]["LEAD"]["role"], pl["ships"]["LEAD"]["cooldown"]))
+        seen.append((pl["ships"]["LEAD"]["role"], pl["ships"]["LEAD"]["contract_cooldown"]))
     assert seen == [("trade", 3), ("trade", 2), ("trade", 1)]
     pl = plan.reconcile(pl, part, [R1])                    # cooldown served → re-pin contract
     assert pl["ships"]["LEAD"]["role"] == "contract"
@@ -141,14 +145,32 @@ def test_strikeout_thresholds_are_knobs():
     part = _partition(traders=["LEAD"])
     prev = plan.note_contract_struck(
         {"ships": {"LEAD": {"role": "contract", "route": None, "station": None,
-                            "strikes": 0, "since": 0, "contract_strikes": 0, "cooldown": 0}}},
+                            "strikes": 0, "since": 0,
+                            "contract_strikes": 0, "contract_cooldown": 0}}},
         True)
     p1 = plan.reconcile(prev, part, [R1], contract_strikeouts=1, contract_cooldown=2)
-    assert p1["ships"]["LEAD"]["role"] == "trade" and p1["ships"]["LEAD"]["cooldown"] == 2
+    assert p1["ships"]["LEAD"]["role"] == "trade" and p1["ships"]["LEAD"]["contract_cooldown"] == 2
     p2 = plan.reconcile(p1, part, [R1], contract_strikeouts=1, contract_cooldown=2)
-    assert p2["ships"]["LEAD"]["role"] == "trade" and p2["ships"]["LEAD"]["cooldown"] == 1
+    assert p2["ships"]["LEAD"]["role"] == "trade" and p2["ships"]["LEAD"]["contract_cooldown"] == 1
     p3 = plan.reconcile(p2, part, [R1], contract_strikeouts=1, contract_cooldown=2)
     assert p3["ships"]["LEAD"]["role"] == "contract"
+
+
+def test_legacy_plan_state_counts_strikeouts_from_zero():
+    # A pre-2.3.0 plan file (or a fresh one after clear()/reset) has NO contract keys on the
+    # lead — the counter must start from zero instead of crashing or mis-demoting, so the
+    # feature deploys onto a live agent's existing state file safely.
+    prev = plan.note_contract_struck(
+        {"ships": {"LEAD": {"role": "contract", "route": None, "station": None,
+                            "strikes": 0, "since": 7}}}, True)
+    pl = plan.reconcile(prev, _partition(traders=["LEAD"]), [R1])
+    assert pl["ships"]["LEAD"]["role"] == "contract"       # 1 strike < threshold — still on
+    assert pl["ships"]["LEAD"]["contract_strikes"] == 1
+    # a missing plan entirely (first window ever / file wiped): the flag can't be attributed
+    # to THIS lead's contract duty (the role guard), so it's dropped — conservative: a
+    # bootstrap window can't mis-demote a fresh lead, at worst demotion waits one window
+    p0 = plan.reconcile(plan.note_contract_struck(None, True), _partition(traders=["LEAD"]), [R1])
+    assert p0["ships"]["LEAD"]["contract_strikes"] == 0
 
 
 def test_note_contract_struck_is_copy_on_write():
@@ -156,3 +178,27 @@ def test_note_contract_struck_is_copy_on_write():
     marked = plan.note_contract_struck(pl, True)
     assert marked["contract_struck"] is True
     assert "contract_struck" not in pl                     # caller's dict untouched
+
+
+# ── unclaimed_rank — where the in-window trade fallback slots in ────────────────────────
+
+
+def test_unclaimed_rank_skips_ranks_haulers_actually_hold():
+    R3 = _route("GOLD", "E", "F")
+    # H1 KEPT a route that slid to rank 1 (hysteresis) — the count of routed ships (1)
+    # would name H1's own rank; the fallback must slot into rank 0 instead.
+    ships = {"LEAD": {"role": "contract", "route": None},
+             "H1": {"role": "trade", "route": R2}}
+    assert plan.unclaimed_rank(ships, [R1, R2, R3]) == 0
+    # holding rank 0 pushes the fallback to rank 1
+    ships["H1"]["route"] = R1
+    assert plan.unclaimed_rank(ships, [R1, R2, R3]) == 1
+
+
+def test_unclaimed_rank_when_every_route_is_held_or_none_ranked():
+    ships = {"H1": {"role": "trade", "route": R1}, "H2": {"role": "trade", "route": R2}}
+    # every fresh route held → past the end (the trade loop clamps to the last rank)
+    assert plan.unclaimed_rank(ships, [R1, R2]) == 2
+    assert plan.unclaimed_rank({}, []) == 0                # no plan / no routes → best rank
+    # a HELD stale route (not in the fresh ranking) claims nothing
+    assert plan.unclaimed_rank({"H1": {"role": "trade", "route": R2}}, [R1]) == 0

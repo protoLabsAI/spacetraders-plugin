@@ -53,7 +53,8 @@ def reconcile(prev: dict | None, partition: dict, ranked: list, *, route_strikes
         the engine reported as STRUCK OUT (``contract_struck`` on ``prev``, stamped via
         ``note_contract_struck`` — unworkable exit, nothing fulfilled) bumps the lead's
         ``contract_strikes``; at ``contract_strikeouts`` the lead is DEMOTED to a plain trade
-        route for ``contract_cooldown`` windows, then re-pinned to contract with a clean
+        route — one no other hauler is carrying in, so the demotion can't bounce a hauler
+        off its route — for ``contract_cooldown`` windows, then re-pinned to contract with a clean
         slate. The flag is consumed here (never carried into the returned plan), so one
         struck window counts exactly once. This is the fix for the pinned-idle lead: an
         unworkable contract slot used to idle the fleet's best hauler EVERY window;
@@ -76,6 +77,13 @@ def reconcile(prev: dict | None, partition: dict, ranked: list, *, route_strikes
     used: set = set()                       # routes already handed out this window (diversify)
 
     traders = partition.get("traders", []) or []
+    # Routes CURRENT traders carried in from the previous window: a trader picking a FRESH
+    # route (the else branch below) must not grab one a later-processed trader is about to
+    # KEEP — the lead is processed first, so a just-demoted lead would otherwise steal the
+    # best route out from under its holder and bounce that hauler elsewhere (exactly the
+    # position churn this module exists to prevent).
+    inbound = {k for k in (_route_key((prev_ships.get(t.get("symbol")) or {}).get("route"))
+                           for t in traders) if k is not None}
     for i, s in enumerate(traders):
         sym = s.get("symbol")
         pa = prev_ships.get(sym) or {}
@@ -83,10 +91,10 @@ def reconcile(prev: dict | None, partition: dict, ranked: list, *, route_strikes
         if i == 0:
             # The lead works contracts — unless it keeps striking out. contract_strikes
             # counts consecutive struck-out contract windows (the engine's report, consumed
-            # above); cooldown counts remaining demoted-to-trade windows. Mirrors the
-            # strikes/since hysteresis the trade routes already use.
+            # above); contract_cooldown counts remaining demoted-to-trade windows. Mirrors
+            # the strikes/since hysteresis the trade routes already use.
             cstrikes = pa.get("contract_strikes", 0)
-            cooldown = pa.get("cooldown", 0)
+            cooldown = pa.get("contract_cooldown", 0)
             if cooldown > 0:
                 cooldown -= 1               # serving the demotion — trade one more window
                 if cooldown == 0:
@@ -101,9 +109,10 @@ def reconcile(prev: dict | None, partition: dict, ranked: list, *, route_strikes
             if cooldown == 0:
                 new[sym] = {"role": "contract", "route": None, "station": None,
                             "strikes": 0, "since": _bump(prev_ships, sym, "contract"),
-                            "contract_strikes": cstrikes, "cooldown": 0}
+                            "contract_strikes": cstrikes, "contract_cooldown": 0}
+                inbound.discard(_route_key(pa.get("route")))   # a re-pinned lead frees its route
                 continue
-            lead_extra = {"contract_strikes": cstrikes, "cooldown": cooldown}
+            lead_extra = {"contract_strikes": cstrikes, "contract_cooldown": cooldown}
             # demoted: fall through — the lead takes a trade route like any other hauler
         pr = pa.get("route")
         pk = _route_key(pr)
@@ -119,8 +128,10 @@ def reconcile(prev: dict | None, partition: dict, ranked: list, *, route_strikes
             new[sym] = {"role": "trade", "route": pr, "station": None,
                         "strikes": pa.get("strikes", 0) + 1, "since": _bump(prev_ships, sym, "trade")}
         else:
-            # no usable prior route → take the best UNUSED fresh route (may be None → idle)
-            route = next((r for r in ranked if _route_key(r) not in used), None)
+            # no usable prior route → take the best fresh route neither handed out this
+            # window (used) nor inbound with another trader (may be None → idle)
+            route = next((r for r in ranked
+                          if _route_key(r) not in used and _route_key(r) not in inbound), None)
             if route:
                 used.add(_route_key(route))
             new[sym] = {"role": "trade", "route": route, "station": None,
@@ -163,6 +174,18 @@ def reconcile(prev: dict | None, partition: dict, ranked: list, *, route_strikes
                     "strikes": 0, "since": _bump(prev_ships, sym, "siphon")}
 
     return {"ships": new, "active": active}
+
+
+def unclaimed_rank(ships: dict, ranked: list) -> int:
+    """The first index into ``ranked`` whose route no assignment in ``ships`` holds — where
+    the contract lead's in-window trade FALLBACK slots in without piling onto another
+    hauler's route. Counting routed ships is NOT equivalent: the keep/hold hysteresis means
+    an assignment's route can sit anywhere in (or outside) the fresh ranking, so the count
+    can name a rank a hauler already occupies. Pure — the engine passes the same ``ranked``
+    it just reconciled with."""
+    held = {_route_key(a.get("route")) for a in (ships or {}).values() if a.get("route")}
+    return next((i for i, r in enumerate(ranked or []) if _route_key(r) not in held),
+                len(held))
 
 
 # ── persistence (thin; never breaks the engine) ─────────────────────────────────────────────

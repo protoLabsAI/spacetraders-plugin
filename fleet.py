@@ -932,9 +932,10 @@ async def autopilot(minutes: float, *, log=None) -> dict:
     # haulers keep their route across windows, probes hold the active route's endpoints live.
     # (This replaced the old stateless re-plan-every-window dispatch, which let positions
     # evaporate each window — the cause of the multi-hour flatline.)
+    from . import plan as _plan
     _pa: dict = {}
+    ranked: list = []
     if system and market_wps:
-        from . import plan as _plan
         ranked = await _ranked_routes(system, market_wps)
         pl = _plan.reconcile(_plan.load(), role, ranked, route_strikes=KNOBS.get("route_strikes"),
                              contract_strikeouts=KNOBS.get("contract_strikeouts"),
@@ -985,12 +986,12 @@ async def autopilot(minutes: float, *, log=None) -> dict:
             elif system and market_wps:
                 jobs[lead] = _trade_loop(lead, deadline, system, market_wps, log=log)
         else:
-            # The unworkable-contract fallback trades the best route the plan did NOT hand
-            # another hauler: reconcile assigns ranks 0..N-1 in order, so the count of
-            # routed ships is the first unclaimed rank.
-            taken = sum(1 for a in _pa.values() if a.get("route"))
-            jobs[lead] = _contract_then_trade(lead, deadline, claimed, lock, system,
-                                              market_wps, rank=taken, log=log)
+            # The unworkable-contract fallback trades the FIRST ranked route no assignment
+            # holds (plan.unclaimed_rank) — NOT the count of routed ships: keep/hold
+            # hysteresis lets a hauler carry a route that slid down the fresh ranking, so
+            # the count can name a rank a hauler already sits on (a saturation pile-up).
+            jobs[lead] = _contract_then_trade(lead, deadline, claimed, lock, system, market_wps,
+                                              rank=_plan.unclaimed_rank(_pa, ranked), log=log)
         # Every other hauler runs its PLAN route — reconcile already spread them across distinct
         # top-N routes (no saturation pile-up). A hauler the plan left without a fresh route
         # (fewer fresh routes than haulers) grabs the best available via the re-ranking loop.
@@ -1168,14 +1169,17 @@ async def report() -> dict:
         label[x["symbol"]] = "siphon"
     for i, t in enumerate(role["traders"]):
         label[t["symbol"]] = "contract" if i == 0 else "trader"
-    # The plan can DEMOTE a striking-out contract lead to trade for a cooldown — mirror it,
-    # or the report would show "contract" for a ship the engine dispatched to trade.
+    rows, hints = [], []
+    # The plan can DEMOTE a striking-out contract lead to trade for a cooldown — mirror it
+    # (or the report would show "contract" for a ship the engine dispatched to trade) and
+    # SAY so: the live pinned-idle lead went unnoticed for hours because no telemetry
+    # surfaced the contract slot's state, and demotion is a policy event ORIENT must see.
     from . import plan as _plan
-    for sym, a in ((_plan.load().get("ships") or {})).items():
+    for sym, a in (_plan.load().get("ships") or {}).items():
         if label.get(sym) == "contract" and a.get("role") == "trade":
             label[sym] = "trader"
-
-    rows, hints = [], []
+            hints.append(f"contract lead {sym} demoted after strikeouts — trading "
+                         f"{a.get('contract_cooldown', 0)} more window(s) before re-pinning contract")
     for s in ships:
         sym, nav, cargo = s["symbol"], s["nav"], s["cargo"]
         units, cap = cargo.get("units", 0), cargo.get("capacity", 0)

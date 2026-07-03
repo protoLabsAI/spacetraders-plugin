@@ -71,6 +71,7 @@ one** policy change, learn, stop.
    | whole map saturating, cr/hr trending down | tighten the sink guard: `st_tune("sink_supply_cutoff","HIGH")` and/or `st_tune("sink_volume_mult","0.5")` |
    | routes go stale before haulers arrive (volatile map) | lower `st_tune("route_max_age","600")` so dispatch uses only fresh prices |
    | a hauler keeps abandoning a good route too fast | raise `st_tune("route_strikes","3")` so the plan holds it longer |
+   | the contract lead keeps burning windows on dead contracts (or re-pins into them too soon) | demote faster: `st_tune("contract_strikeouts","1")`; and/or trade longer before retrying: `st_tune("contract_cooldown","8")` — the plan already demotes at 2 strikeouts for 4 windows |
    | crashes from over-buying a pricey good | lower `st_tune("max_spend_frac","0.3")` — commit less cash per trade |
    | off-track for the deadline, thin map | research with `st_docs` / `web_search`, then pick a doctrine with `st_strategy` |
    | a genuinely mis-cast hull (rare) | `st_assign(...)` — but this is a **manual exception**, not a per-tick reflex (see Guardrails) |
