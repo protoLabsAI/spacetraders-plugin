@@ -333,6 +333,25 @@ def test_reroute_moves_the_stop_when_the_buyer_covers_the_whole_yield(mods, monk
     assert game.jettisons == []
 
 
+def test_glut_at_the_reroute_target_is_kept_not_jettisoned(mods, monkeypatch):
+    """[4604] partway through the SIDE-TRIP sell: the buyer lists the ore but its demand
+    runs out mid-haul. The leftover must ride along — not be jettisoned at the very
+    market just adopted as the standing stop (which provably buys it next visit)."""
+    fleet, client = mods
+    buyer = {"tradeGoods": [{"symbol": "COPPER_ORE", "tradeVolume": 5}],
+             "imports": [{"symbol": "COPPER_ORE"}], "exports": [], "exchange": []}
+    game = FakeGame({"COPPER_ORE": 15}, {BAD_MKT: FUEL_ONLY, BUYER: buyer},
+                    err=client.SpaceTradersError, sell_cap=10)
+    _wire(fleet, monkeypatch, game, sellers=[BUYER])
+
+    res = asyncio.run(fleet._mining_loop(SHIP, 10.0, AST, BAD_MKT))
+
+    assert res.startswith("1 mining run(s)")
+    assert game.jettisons == []                              # the glut tail survives
+    assert game.cargo["COPPER_ORE"] == 5                     # held for the next visit
+    assert [(w, u) for w, g, u in game.sells] == [(BUYER, 5), (BUYER, 5)]
+
+
 def test_saturated_importer_tail_is_kept_not_jettisoned(mods, monkeypatch):
     """[4604] mid-haul at the sole ore importer: the market LISTS the good, demand just
     ran out (documented-normal saturation). The tail must ride along for the next visit

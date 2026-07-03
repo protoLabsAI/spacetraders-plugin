@@ -561,7 +561,10 @@ async def _reroute_or_jettison(sym: str, market: str, refused: dict, *,
     _markets_buying pool uses); whatever still can't be sold is jettisoned — a hold of
     unsellable ore blocks every future extract, so freeing it beats hoarding it. Only
     ``refused`` goods are ever jettisoned: a good the market LISTS is a sale deferred,
-    not a sale denied, and a haul that never reached a marketplace proves nothing.
+    not a sale denied, and a haul that never reached a marketplace proves nothing. The
+    same gate applies AT the side-trip market: a good it lists but didn't absorb this
+    visit ([4604] glut) is spared too — when the stop moves there the next visit sells
+    it, and destroying it would be cargo loss at the very buyer we just found.
     Returns ``(extra_credits, new_market | None, ok, spent)``. ``new_market`` proposes
     moving the standing sell stop and is set ONLY when the side-trip market also trades
     everything in ``must_trade`` (the yield goods the assigned market WAS buying) —
@@ -572,7 +575,7 @@ async def _reroute_or_jettison(sym: str, market: str, refused: dict, *,
     run, the exact rate-budget leak this guard exists to stop. ok=False ⇒ even jettison
     failed, and the caller bails out for the window exactly like the extract-rejection
     guard — never an unbounded retry storm."""
-    extra, new_market, spent = 0, None, False
+    extra, new_market, spent, deferred = 0, None, False, set()
     if allow_reroute:
         spent = True
         system = T._system_of(market)
@@ -597,7 +600,8 @@ async def _reroute_or_jettison(sym: str, market: str, refused: dict, *,
             if await travel_to(sym, target, log=log):
                 try:
                     await C.call("POST", f"/my/ships/{sym}/dock")
-                    extra, _, _ = await _sell_all_here(sym, log=log)
+                    extra, _, t_kept = await _sell_all_here(sym, log=log)
+                    deferred = set(t_kept)   # listed HERE, just not absorbed — spare below
                     # Adopt the target as the standing stop only if it covers every
                     # good the assigned market was buying from this yield — else this
                     # stays a side-trip and the loop returns to the assigned market.
@@ -622,6 +626,12 @@ async def _reroute_or_jettison(sym: str, market: str, refused: dict, *,
             break                              # ONE attempt, win or lose — bounded
     ok = True
     for good in list(refused):
+        if good in deferred:
+            # The side-trip market LISTS this good — the chunked sell just hit its
+            # demand limit ([4604]) partway. Same evidence gate as `kept` at the
+            # assigned stop: it rides along (when the stop moved here the next visit
+            # sells it; otherwise the next run's spent-budget pass settles it).
+            continue
         left = await _held(sym, good)
         if left <= 0:
             continue
@@ -629,7 +639,7 @@ async def _reroute_or_jettison(sym: str, market: str, refused: dict, *,
             await C.call("POST", f"/my/ships/{sym}/jettison",
                          json={"symbol": good, "units": left})
             DLOG.record("sell-guard",
-                        f"{sym}: jettisoned {left}×{good} — {market} refused it, no buyer found")
+                        f"{sym}: jettisoned {left}×{good} — {market} refused it, no buyer secured")
             if log:
                 log(f"{sym}: jettisoned {left}×{good} — no reachable market buys it "
                     f"(freeing the hold so extraction can continue)")
