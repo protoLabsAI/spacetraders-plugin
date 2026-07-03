@@ -75,7 +75,12 @@ fleet by role, all guarded against loss:
 
 - **probes SCOUT** markets (free) → build the price map trade needs;
 - **one cargo ship works CONTRACTS** — the capital base (contracts are capped at one
-  active per agent, so they seed, they don't scale);
+  active per agent, so they seed, they don't scale). When no **workable** contract exists
+  (un-sourceable good, DRIFT-only delivery, none on offer), the lead **falls back to
+  trade** for the rest of the window on the best route no other hauler holds — and a lead
+  that strikes out `contract_strikeouts` windows running (nothing fulfilled) is **demoted
+  to trade** for a `contract_cooldown`-window cooldown before re-pinning contracts, so
+  the fleet's best hauler never idles on a dead contract slot;
 - **ships with a mining laser MINE** the nearest asteroid and sell the ore — the engine
   classifies each ship by its mounts, so a mining drone digs instead of being mis-cast;
 - **every other cargo ship runs the best profitable TRADE route** — the scaling lever,
