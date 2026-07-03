@@ -58,8 +58,9 @@ async def _distance(system: str, a: str, b: str) -> float:
 
 async def _nearest_fuel(system: str, here: str) -> tuple | None:
     """(waypoint, distance) of the closest FUEL_STATION to ``here``, or None."""
+    # FUEL_STATION is a waypoint TYPE, not a trait — traits=FUEL_STATION 422s.
     stations = await call("GET", f"/systems/{system}/waypoints",
-                          params={"traits": "FUEL_STATION", "limit": 20})
+                          params={"type": "FUEL_STATION", "limit": 20})
     best = None
     for s in stations:
         d = await _distance(system, here, s["symbol"])
@@ -705,11 +706,18 @@ async def st_waypoints(system: str, trait: str = "") -> str:
 
     Args:
         system: system symbol, e.g. "X1-DF55".
-        trait: optional trait filter (recommended).
+        trait: optional trait or waypoint-type filter (recommended).
     """
+    # The API filters waypoint TYPES (ASTEROID, FUEL_STATION, JUMP_GATE, …) via ?type=
+    # and traits (MARKETPLACE, SHIPYARD, …) via ?traits= — sending a type as a trait 422s.
+    _TYPES = {"PLANET", "GAS_GIANT", "MOON", "ORBITAL_STATION", "JUMP_GATE",
+              "ASTEROID_FIELD", "ASTEROID", "ENGINEERED_ASTEROID", "ASTEROID_BASE",
+              "NEBULA", "DEBRIS_FIELD", "GRAVITY_WELL", "ARTIFICIAL_GRAVITY_WELL",
+              "FUEL_STATION"}
     base = {"limit": 20}
     if trait:
-        base["traits"] = trait.upper()
+        f = trait.upper()
+        base["type" if f in _TYPES else "traits"] = f
     wps: list = []
     try:
         page = 1
@@ -730,6 +738,8 @@ async def st_waypoints(system: str, trait: str = "") -> str:
 
     def _row(w: dict) -> str:
         flags = [_KEY[t["symbol"]] for t in w.get("traits", []) if t["symbol"] in _KEY]
+        if (w.get("type") or "") == "FUEL_STATION":
+            flags.append("fuel")             # it's a type, never a trait — _KEY misses it
         if "ASTEROID" in (w.get("type") or ""):
             flags.append("mineable")
         tail = " · " + " ".join(flags) if flags else ""
