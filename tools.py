@@ -398,7 +398,9 @@ async def st_ship(ship: str) -> str:
     if s.get("nav", {}).get("status") == "IN_TRANSIT":
         eta = _eta_seconds(s["nav"])
         if eta is not None:
-            extra += f" | arriving in {eta}s"
+            # Nudge the yield: an agent that lands here mid-transit should wait, not
+            # re-check in a loop (#1702). One check is fine; a second means wait().
+            extra += f" | arriving in {eta}s → wait({eta}, …) to yield, don't re-check"
     return _ship_line(s) + extra
 
 
@@ -435,7 +437,9 @@ async def st_navigate(ship: str, waypoint: str, mode: str = "") -> str:
     """Low-level single hop with an explicit flight `mode` — prefer st_travel
     (it handles fuel + routing); use st_navigate only to force a mode. Auto-orbits.
 
-    Burns fuel; returns the arrival time. Same system only — use a jump gate for
+    Burns fuel; returns the ETA in SECONDS and the exact ``wait(eta, …)`` call to
+    yield until arrival — do NOT poll st_ship in a loop to wait it out (that stacks
+    wake-ups and burns the turn). Same system only — use a jump gate for
     interstellar travel. ``mode`` sets the flight mode before flying:
     CRUISE (default, fuel ≈ distance), DRIFT (≈1 fuel, slow — use to limp to a
     fuel station when low), BURN (2× fuel, fast), STEALTH. CRUISE fuel cost equals
@@ -461,9 +465,17 @@ async def st_navigate(ship: str, waypoint: str, mode: str = "") -> str:
         return f"Error: {e}"
     nav = d.get("nav", {})
     fuel = d.get("fuel", {})
-    arrival = nav.get("route", {}).get("arrival", "?")
-    return (f"{ship} → {waypoint} [{nav.get('flightMode', mode or 'CRUISE')}]: IN_TRANSIT, "
-            f"arrival {arrival} | fuel {fuel.get('current', '?')}/{fuel.get('capacity', '?')}")
+    eta = _eta_seconds(nav)
+    eta_s = f"{eta}s" if eta is not None else "?"
+    mode_s = nav.get("flightMode", mode or "CRUISE")
+    fuel_s = f"{fuel.get('current', '?')}/{fuel.get('capacity', '?')}"
+    # Hand the agent the ETA in SECONDS + the exact wait() call — don't make it diff an
+    # ISO arrival against current_time (it lowballs and then polls, stacking wakes, #1702).
+    return (
+        f"{ship} → {waypoint} [{mode_s}]: IN_TRANSIT, arriving in {eta_s} | fuel {fuel_s}. "
+        f"Don't poll st_ship to wait it out — call wait({eta if eta is not None else '<eta>'}, "
+        f'"<what to do when {ship} arrives at {waypoint}>") ONCE to yield until arrival.'
+    )
 
 
 @tool
@@ -515,7 +527,10 @@ async def st_travel(ship: str, destination: str) -> str:
     system = nav["systemSymbol"]
     if nav["status"] == "IN_TRANSIT":
         eta = _eta_seconds(nav)
-        return f"{ship} already IN_TRANSIT → {here}, arriving in {eta}s. Wait, then call again."
+        return (
+            f"{ship} already IN_TRANSIT → {here}, arriving in {eta}s. "
+            f'Call wait({eta}, "call st_travel({ship}, {destination}) again") ONCE — don\'t poll.'
+        )
     if here == destination:
         return f"{ship} is already at {destination}."
 
