@@ -243,8 +243,63 @@ def register(registry) -> None:
             return VerifyResult(have >= want, f"charted {have} / {want} in {system}", str(have))
 
         registry.register_goal_verifier("spacetraders:charted_count", _verify_charted_count)
+
+        async def _verify_api_errors(spec, ctx):
+            # Met = ONE (endpoint, status) pair crossed the floor inside the window.
+            # No API call here — the ground truth is the client's own in-process error
+            # tally (client.record_api_error, every non-429 error response), because
+            # the failure class this catches never surfaces server-side: a malformed
+            # request that fails politely forever (157×422 on ?traits=FUEL_STATION).
+            from graph.goals.types import VerifyResult
+
+            from . import client, watches
+            args = spec.get("args") or {}
+            window_s = float(args.get("window_s", 1800.0))
+            met, detail = watches.api_errors_met(
+                client.api_error_stats(window_s), int(args.get("min_count", 10)),
+                client.api_error_samples(window_s))   # detail carries the last concrete request
+            return VerifyResult(met, detail, detail)
+
+        registry.register_goal_verifier("spacetraders:api_errors", _verify_api_errors)
+
+        async def _verify_engine_stopped(spec, ctx):
+            # Met = the engine sat STOPPED past the grace period while a token is
+            # configured (the hour of 375k idle credits st-flatline can't see — its
+            # stall detector only runs while the engine produces windows). The stop
+            # clock starts at the first stopped SIGHTING and persists in the watch
+            # state file — the drawdown idiom: ground truth owns its own history.
+            import time
+
+            from graph.goals.types import VerifyResult
+
+            from . import fleet, watches
+            from .client import load_token
+            running = bool(fleet.ops_status().get("running"))
+            has_token = load_token() is not None
+            min_s = float((spec.get("args") or {}).get("min_stopped_s", 1800.0))
+            st = watches.load_state()
+            now = time.time()
+            met, since = watches.engine_stopped_too_long(
+                running, has_token, st.get("engine_stopped_since"), now, min_s)
+            if since != st.get("engine_stopped_since"):
+                if since is None:
+                    st.pop("engine_stopped_since", None)
+                else:
+                    st["engine_stopped_since"] = since
+                watches.save_state(st)
+            if running:
+                detail = "engine running"
+            elif not has_token:
+                detail = "no token configured — stopped is the expected state"
+            else:
+                detail = (f"engine stopped for {(now - (since or now)) / 60:.0f} min "
+                          f"(grace {min_s / 60:.0f} min)")
+            return VerifyResult(met, detail, detail)
+
+        registry.register_goal_verifier("spacetraders:engine_stopped", _verify_engine_stopped)
         log.info("[spacetraders] registered tripwire verifiers: net_worth, drawdown, "
-                 "reset_detected, contract_deadline, opportunity, charted_count")
+                 "reset_detected, contract_deadline, opportunity, charted_count, "
+                 "api_errors, engine_stopped")
 
     # Goal hook (ADR 0028, PR3) — when the operator's substrate goal is achieved, wind
     # down the self-perpetuating engine. This is why WHEN to stop isn't hardcoded in the
@@ -334,9 +389,11 @@ def register(registry) -> None:
         watches.arm_all()
 
     def _epoch_clear(_payload) -> None:
-        from . import watches
+        from . import client, watches
         watches.clear_epoch_state()
-        log.info("[spacetraders] universe reset — epoch state (high-water mark) cleared")
+        client.clear_api_errors()   # the dead token's 401 wall must not trip st-api-errors
+        log.info("[spacetraders] universe reset — epoch state (high-water mark, "
+                 "API error tally) cleared")
 
     async def _synthesize(payload) -> None:
         # v1.9: every lesson_every-th window, distill ground truth into ONE durable
@@ -366,7 +423,18 @@ def register(registry) -> None:
     from . import fleet
 
     async def _fleet_surface_start() -> None:
-        log.info("[spacetraders] fleet-engine surface ready (autopilot starts on demand)")
+        # Arm the tripwires HERE, not only at engine start: the host keeps watches in
+        # memory only, so a restart while the engine is stopped would otherwise boot
+        # with ZERO watches armed — st-engine-stopped dead in exactly the state it
+        # exists to catch (the idle-hour incident). Surfaces start after the watch
+        # controller is up (server lifespan vs agent_init), and arm_all() degrades to
+        # a logged no-op if it isn't. (FakeRegistry keeps only surface NAMES —
+        # protoAgent#1729 — so the register() smoke captures this callable through a
+        # subclass to keep the arming wiring asserted.)
+        from . import watches
+        watches.arm_all()
+        log.info("[spacetraders] fleet-engine surface ready (autopilot starts on demand; "
+                 "tripwires armed)")
 
     async def _fleet_surface_stop() -> None:
         try:

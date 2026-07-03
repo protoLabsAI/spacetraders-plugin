@@ -1204,6 +1204,15 @@ async def report() -> dict:
     if not _ROUTE_CACHE.get("routes") and any(v in ("trader", "contract") for v in label.values()):
         hints.append("no profitable route mapped — scout more markets or lower min_margin")
 
+    # API-error tally (st-api-errors' ground truth) — surfaced HERE because the trip
+    # prompt sends the agent to st_report; below the trip floor a repeating shape is
+    # still worth a look (3+ same-shape failures isn't ambient flake anymore).
+    err_stats = C.api_error_stats()
+    if err_stats and max(err_stats.values()) >= 3:
+        from . import watches as W
+        _, err_detail = W.api_errors_met(err_stats, 10, C.api_error_samples())
+        hints.append(f"API errors (30 min): {err_detail}")
+
     # Build the standard telemetry envelope (status / metrics / hints / decisions / sections),
     # on the shared SDK helper (protoAgent #1027), carrying the existing keys as extras so the
     # st_report tool + dashboard consume it unchanged.

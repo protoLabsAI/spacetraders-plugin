@@ -1,14 +1,16 @@
 """register() smoke — the full contribution set, host-only (testkit).
 
 The pure suites prove the predicates; THIS proves the wiring: ``register(FakeRegistry)``
-must contribute every seam the manifest and docs/sdk-round2.md claim — eight goal
+must contribute every seam the manifest and docs/sdk-round2.md claim — eleven goal
 verifiers, watch hooks, own-bus subscriptions, routers (dashboard + gated data + the
 test-connection route), crew subagents, and the toolset. Plus the two verifiers whose
 logic spans an API call + persisted state (drawdown, reset_detected), run end-to-end
 against a faked client.
 
-Note: FakeRegistry doesn't yet mirror ``register_chat_command`` — the plugin's
-``hasattr`` guard makes that a silent skip here (gap filed upstream).
+Note: FakeRegistry keeps only surface NAMES — ``register_surface`` drops the
+start/stop callables (protoAgent#1729), so the fleet surface's lifecycle wiring is
+asserted here through a local capturing subclass until the upstream mirror lands
+(the same route ``register_chat_command`` took before protoAgent#1637 closed it).
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ EXPECTED_VERIFIERS = {
     "spacetraders:credits", "spacetraders:fleet_size", "spacetraders:cargo_capacity",
     "spacetraders:net_worth", "spacetraders:drawdown", "spacetraders:reset_detected",
     "spacetraders:contract_deadline", "spacetraders:opportunity",
-    "spacetraders:charted_count",
+    "spacetraders:charted_count", "spacetraders:api_errors", "spacetraders:engine_stopped",
 }
 
 
@@ -63,6 +65,34 @@ def test_register_contributes_the_full_set(reg):
     assert prefixes.count(None) == 1
     assert "/api/plugins/spacetraders" in prefixes
     assert "" in prefixes
+
+
+class _SurfaceCapturingRegistry(testkit.FakeRegistry):
+    """FakeRegistry.register_surface drops the start/stop callables (protoAgent#1729),
+    so without this capture the arm-at-host-start wiring would ship green even with the
+    ``arm_all()`` call deleted — verified by exactly that mutation. Delete once the
+    upstream mirror captures the callables."""
+
+    def register_surface(self, start, stop=None, name=None, reload=None) -> None:
+        super().register_surface(start, stop=stop, name=name, reload=reload)
+        self.surface_specs = getattr(self, "surface_specs", {})
+        self.surface_specs[name] = (start, stop)
+
+
+def test_fleet_surface_start_arms_the_tripwires(pkg, monkeypatch):
+    import importlib
+
+    r = _SurfaceCapturingRegistry({"token": "", "account_token": "", "call_sign": "", "faction": ""})
+    pkg.register(r)
+    start, _stop = r.surface_specs["spacetraders-fleet"]
+
+    # A host restart while the engine is stopped must re-arm the suite: the host keeps
+    # watches in memory only, and st-engine-stopped exists for exactly that state.
+    watches = importlib.import_module(f"{pkg.__name__}.watches")
+    armed = []
+    monkeypatch.setattr(watches, "arm_all", lambda *a, **kw: armed.append(True) or {})
+    asyncio.run(start())
+    assert armed == [True]
 
 
 def _fake_call(responses: dict):
@@ -114,6 +144,63 @@ def test_reset_verifier_baselines_then_trips_and_rolls_epoch(pkg, reg, tmp_path,
 
     res = asyncio.run(verify({"args": {}}, None))  # same epoch again → no re-trip storm
     assert res.met is False
+
+
+def test_engine_stopped_verifier_persists_clock_and_trips(pkg, reg, tmp_path, monkeypatch):
+    import importlib
+    import time as _time
+
+    watches = importlib.import_module(f"{pkg.__name__}.watches")
+    fleet = importlib.import_module(f"{pkg.__name__}.fleet")
+    client = importlib.import_module(f"{pkg.__name__}.client")
+    monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "state.json")
+    monkeypatch.setattr(client, "load_token", lambda: "tok")
+    monkeypatch.setattr(fleet, "ops_status", lambda: {"running": False})
+    verify = reg.verifiers["spacetraders:engine_stopped"]
+    spec = {"args": {"min_stopped_s": 1800.0}}
+
+    res = asyncio.run(verify(spec, None))            # first stopped sighting: clock starts
+    assert res.met is False
+    assert watches.load_state()["engine_stopped_since"] > 0
+
+    watches.save_state({"engine_stopped_since": _time.time() - 3_600})
+    res = asyncio.run(verify(spec, None))            # the idle-hour incident shape
+    assert res.met is True and "stopped for" in res.reason
+
+    monkeypatch.setattr(fleet, "ops_status", lambda: {"running": True})
+    res = asyncio.run(verify(spec, None))            # running again → clock cleared
+    assert res.met is False
+    assert "engine_stopped_since" not in watches.load_state()
+
+
+def test_api_errors_verifier_reads_the_client_tally(pkg, reg):
+    import importlib
+
+    client = importlib.import_module(f"{pkg.__name__}.client")
+    client._API_ERRORS.clear()
+    for _ in range(10):
+        client.record_api_error("GET", "/systems/X1-AB/waypoints", 422,
+                                params={"traits": "FUEL_STATION"})
+    res = asyncio.run(reg.verifiers["spacetraders:api_errors"](
+        {"args": {"min_count": 10, "window_s": 1800.0}}, None))
+    client._API_ERRORS.clear()                       # don't leak tallies into sibling tests
+    assert res.met is True
+    assert "422" in res.reason and "{system}" in res.reason
+    # the trip detail must quote the CONCRETE request — the query param IS the bug
+    assert "traits=FUEL_STATION" in res.reason
+
+
+def test_reset_recovered_clears_the_api_error_tally(pkg, reg, tmp_path, monkeypatch):
+    import importlib
+
+    watches = importlib.import_module(f"{pkg.__name__}.watches")
+    client = importlib.import_module(f"{pkg.__name__}.client")
+    monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "state.json")
+    client._API_ERRORS.clear()
+    client.record_api_error("GET", "/my/agent", 401)   # the dead token's 401 wall
+    for handler in reg.handlers["spacetraders.reset_recovered"]:
+        handler({})
+    assert client.api_error_stats() == {}
 
 
 def test_verifier_api_failure_is_a_readable_miss(reg, pkg, monkeypatch):

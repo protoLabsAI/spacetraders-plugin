@@ -98,6 +98,26 @@ one** policy change, learn, stop.
 - **Ground-truth, don't trust the transcript.** Read `st_report` / `st_agent` for live state; a
   background window earns in a different context than your chat goal.
 
+## Tripwire responses (ops watches)
+
+The watch suite wakes you in the Activity thread when something needs the brain. Two ops
+tripwires guard failure shapes that once went unnoticed — respond to them like this:
+
+- **`st-engine-stopped`** — the engine sat stopped >30 min with a token configured (idle
+  credits earn nothing). Check `st_report` and the recent engine log: if nothing says the
+  stop was intentional (an operator stop, a goal achieved), `st_autopilot_start` and note
+  what took it down. If it *was* intentional, acknowledge and leave it — don't fight the
+  operator.
+- **`st-api-errors`** — one endpoint keeps failing the same way (the client tallies every
+  non-429 error by endpoint shape; the trip detail carries the last *concrete* request,
+  query string included — that's where the bug usually hides). First rule out auth: a
+  wall of 401s across endpoints is a dead token (universe reset → `st-reset` playbook),
+  not a bad request. Otherwise treat it as a **request-shape bug in the plugin until
+  proven otherwise** — precedent: 157×422 on `?traits=FUEL_STATION` (a waypoint TYPE sent
+  as a trait), silent for weeks. `memory_ingest` a lesson quoting the exact request so
+  the shape is never retried blind, and if it is a plugin defect *say so explicitly* so
+  the operator ships a fix.
+
 ## Why this beats a static bot
 Other engines hard-code a planner (a VRP solver, fixed heuristics). Here the deterministic engine
 stays simple and **self-stabilizing**, and you re-weight *doctrine* against live telemetry — slowly,
