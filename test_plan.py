@@ -4,6 +4,8 @@ The stateless engine re-planned every window, so positions never stuck (the "pos
 sabotage" the strategist fought). These cover the incremental reconcile that fixes it:
 a hauler KEEPS its route while it's still fresh, is HELD through a strike before being
 reassigned, probes STATION the active route's endpoints, and departed ships are dropped.
+A contract lead that keeps STRIKING OUT is demoted to trade for a cooldown (the fix for
+the lead an unworkable contract slot pinned idle every window).
 
 ``plan.reconcile`` is pure (no I/O, no relative imports), so it tests host-free like
 ``roles`` / ``analysis`` — ``import plan``.
@@ -91,3 +93,66 @@ def test_miners_and_siphoners_keep_capability_role():
     pl = plan.reconcile({}, _partition(miners=["M1"], siphoners=["S1"], traders=["LEAD"]), [R1])
     assert pl["ships"]["M1"]["role"] == "mine"
     assert pl["ships"]["S1"]["role"] == "siphon"
+
+
+# ── contract-lead strikeouts — demote a lead the contract slot keeps idling ─────────────
+
+
+def test_lead_demoted_to_trade_after_two_strikeouts():
+    part = _partition(traders=["LEAD", "H1"])
+    # strikeout 1: the engine reported the window struck out → count it, keep the lead on
+    p1 = plan.reconcile(plan.note_contract_struck(plan.reconcile({}, part, [R1, R2]), True),
+                        part, [R1, R2])
+    assert p1["ships"]["LEAD"]["role"] == "contract"
+    assert p1["ships"]["LEAD"]["contract_strikes"] == 1
+    assert "contract_struck" not in p1                     # the flag is consumed, not carried
+    # strikeout 2: threshold hit → demoted to a REAL trade route with the cooldown armed
+    p2 = plan.reconcile(plan.note_contract_struck(p1, True), part, [R1, R2])
+    lead = p2["ships"]["LEAD"]
+    assert lead["role"] == "trade" and lead["cooldown"] == 4
+    assert lead["route"] is not None                       # trades, not idles
+    # the demoted lead joins the diversify pool — H1 still gets a distinct route
+    assert lead["route"] != p2["ships"]["H1"]["route"]
+
+
+def test_successful_contract_window_clears_the_strikeout_count():
+    prev = {"ships": {"LEAD": {"role": "contract", "route": None, "station": None,
+                               "strikes": 0, "since": 2, "contract_strikes": 1, "cooldown": 0}}}
+    pl = plan.reconcile(prev, _partition(traders=["LEAD"]), [R1])   # no struck flag → success
+    assert pl["ships"]["LEAD"]["role"] == "contract"
+    assert pl["ships"]["LEAD"]["contract_strikes"] == 0
+
+
+def test_cooldown_counts_down_then_repromotes_with_clean_slate():
+    part = _partition(traders=["LEAD"])
+    pl = {"ships": {"LEAD": {"role": "trade", "route": R1, "station": None,
+                             "strikes": 0, "since": 0, "contract_strikes": 2, "cooldown": 4}}}
+    seen = []
+    for _ in range(3):
+        pl = plan.reconcile(pl, part, [R1])
+        seen.append((pl["ships"]["LEAD"]["role"], pl["ships"]["LEAD"]["cooldown"]))
+    assert seen == [("trade", 3), ("trade", 2), ("trade", 1)]
+    pl = plan.reconcile(pl, part, [R1])                    # cooldown served → re-pin contract
+    assert pl["ships"]["LEAD"]["role"] == "contract"
+    assert pl["ships"]["LEAD"]["contract_strikes"] == 0    # fresh strikeouts needed to demote again
+
+
+def test_strikeout_thresholds_are_knobs():
+    part = _partition(traders=["LEAD"])
+    prev = plan.note_contract_struck(
+        {"ships": {"LEAD": {"role": "contract", "route": None, "station": None,
+                            "strikes": 0, "since": 0, "contract_strikes": 0, "cooldown": 0}}},
+        True)
+    p1 = plan.reconcile(prev, part, [R1], contract_strikeouts=1, contract_cooldown=2)
+    assert p1["ships"]["LEAD"]["role"] == "trade" and p1["ships"]["LEAD"]["cooldown"] == 2
+    p2 = plan.reconcile(p1, part, [R1], contract_strikeouts=1, contract_cooldown=2)
+    assert p2["ships"]["LEAD"]["role"] == "trade" and p2["ships"]["LEAD"]["cooldown"] == 1
+    p3 = plan.reconcile(p2, part, [R1], contract_strikeouts=1, contract_cooldown=2)
+    assert p3["ships"]["LEAD"]["role"] == "contract"
+
+
+def test_note_contract_struck_is_copy_on_write():
+    pl = {"ships": {}}
+    marked = plan.note_contract_struck(pl, True)
+    assert marked["contract_struck"] is True
+    assert "contract_struck" not in pl                     # caller's dict untouched

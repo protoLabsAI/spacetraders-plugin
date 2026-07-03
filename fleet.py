@@ -15,6 +15,7 @@ leg. See `autopilot()` in tools.py for the agent-facing entry point.
 from __future__ import annotations
 
 import asyncio
+import re
 
 from . import client as C
 from . import events as E
@@ -657,19 +658,42 @@ async def _trade_loop(sym: str, deadline: float, system: str, market_wps: list,
     return f"completed {runs} trade run(s)" if runs else "no profitable route this window — idled"
 
 
+# The unworkable-contract exit markers _contract_loop returns — shared by the trade-fallback
+# trigger and the strikeout classifier so the two predicates can't drift apart.
+_CONTRACT_STUCK = ("declined", "unreachable", "no more available", "could not", "couldn't",
+                   "skipped")
+
+
+def _contract_struck_out(res: str) -> bool:
+    """True iff a contract window produced NOTHING: the loop exited on an unworkable-contract
+    path with ZERO contracts fulfilled. Every unworkable exit leads with the fulfilled count
+    ("0 done; declined …"), so a lead that fulfilled one and THEN ran dry is a success — the
+    demotion in plan.reconcile must only count windows where the contract role earned nothing
+    at all. A deadline-exhausted window ("completed 0 contract(s)" — mid-haul, still working)
+    is not a strikeout either. Pure — host-free testable."""
+    m = re.match(r"\s*(\d+)", res or "")
+    if m and int(m.group(1)) > 0:
+        return False
+    return any(k in (res or "") for k in _CONTRACT_STUCK)
+
+
 async def _contract_then_trade(sym: str, deadline: float, claimed: set, lock, system: str,
-                               market_wps: list, *, log=None) -> str:
+                               market_wps: list, *, rank: int = 0, log=None) -> str:
     """The lead cargo ship works contracts, but if there's no WORKABLE contract this window
     (declined as un-sourceable/unreachable, or a slot blocked by an un-fulfillable accepted
     one), it FALLS BACK to trade routes for the rest of the window instead of sitting idle —
-    so the only cargo ship keeps earning even while a dead contract waits out its expiry."""
+    on ``rank``, the best route the plan did NOT already hand another hauler (no saturation
+    pile-up). The window's outcome is reported into the persistent plan first
+    (plan.report_contract_window), so the next reconcile can demote a lead that keeps
+    striking out instead of re-pinning it to a dead contract slot every window."""
     res = await _contract_loop(sym, deadline, claimed, lock, log=log)
-    stuck = any(k in res for k in ("declined", "unreachable", "no more available",
-                                   "could not", "couldn't", "skipped"))
+    from . import plan as _plan
+    _plan.report_contract_window(_contract_struck_out(res))
+    stuck = any(k in res for k in _CONTRACT_STUCK)
     if stuck and _now() < deadline and system and market_wps:
         if log:
             log(f"{sym}: no workable contract ({res}) — trading instead")
-        tres = await _trade_loop(sym, deadline, system, market_wps, log=log)
+        tres = await _trade_loop(sym, deadline, system, market_wps, rank=rank, log=log)
         return f"{res}; fell back to trade → {tres}"
     return res
 
@@ -891,7 +915,9 @@ async def autopilot(minutes: float, *, log=None) -> dict:
     #   • MINERS (a mining laser) run the survey→extract→sell loop at the nearest
     #     asteroid — a dedicated mining drone finally mines instead of being mis-cast
     #     as a hauler (its 15-unit hold used to sweep it into the trade rotation);
-    #   • ONE trader works CONTRACTS (the capital base — capped at 1/agent);
+    #   • ONE trader works CONTRACTS (the capital base — capped at 1/agent); an
+    #     unworkable window falls back to trade, and the plan DEMOTES a lead that
+    #     keeps striking out (cooldown) so it never idles on a dead contract slot;
     #   • every OTHER trader runs the best profitable TRADE route (the scaling lever
     #     — independent + spread-guarded; idles, never loses, if none yet).
     if system:
@@ -910,7 +936,9 @@ async def autopilot(minutes: float, *, log=None) -> dict:
     if system and market_wps:
         from . import plan as _plan
         ranked = await _ranked_routes(system, market_wps)
-        pl = _plan.reconcile(_plan.load(), role, ranked, route_strikes=KNOBS.get("route_strikes"))
+        pl = _plan.reconcile(_plan.load(), role, ranked, route_strikes=KNOBS.get("route_strikes"),
+                             contract_strikeouts=KNOBS.get("contract_strikeouts"),
+                             contract_cooldown=KNOBS.get("contract_cooldown"))
         _plan.save(pl)
         _pa = pl["ships"]
     # Probes: STATION the active route's endpoints (stable plan), the rest round-robin SCOUT the
@@ -947,8 +975,22 @@ async def autopilot(minutes: float, *, log=None) -> dict:
             elif system and market_wps:
                 jobs[s["symbol"]] = _trade_loop(s["symbol"], deadline, system, market_wps, log=log)
     if traders:
-        jobs[traders[0]["symbol"]] = _contract_then_trade(
-            traders[0]["symbol"], deadline, claimed, lock, system, market_wps, log=log)
+        lead = traders[0]["symbol"]
+        la = _pa.get(lead) or {}
+        if la.get("role") == "trade":
+            # reconcile DEMOTED a striking-out lead (contract cooldown) — it trades this
+            # window on its plan route, exactly like any other hauler.
+            if la.get("route"):
+                jobs[lead] = _trade_route_loop(lead, deadline, la["route"], log=log)
+            elif system and market_wps:
+                jobs[lead] = _trade_loop(lead, deadline, system, market_wps, log=log)
+        else:
+            # The unworkable-contract fallback trades the best route the plan did NOT hand
+            # another hauler: reconcile assigns ranks 0..N-1 in order, so the count of
+            # routed ships is the first unclaimed rank.
+            taken = sum(1 for a in _pa.values() if a.get("route"))
+            jobs[lead] = _contract_then_trade(lead, deadline, claimed, lock, system,
+                                              market_wps, rank=taken, log=log)
         # Every other hauler runs its PLAN route — reconcile already spread them across distinct
         # top-N routes (no saturation pile-up). A hauler the plan left without a fresh route
         # (fewer fresh routes than haulers) grabs the best available via the re-ranking loop.
@@ -1126,6 +1168,12 @@ async def report() -> dict:
         label[x["symbol"]] = "siphon"
     for i, t in enumerate(role["traders"]):
         label[t["symbol"]] = "contract" if i == 0 else "trader"
+    # The plan can DEMOTE a striking-out contract lead to trade for a cooldown — mirror it,
+    # or the report would show "contract" for a ship the engine dispatched to trade.
+    from . import plan as _plan
+    for sym, a in ((_plan.load().get("ships") or {})).items():
+        if label.get(sym) == "contract" and a.get("role") == "trade":
+            label[sym] = "trader"
 
     rows, hints = [], []
     for s in ships:
