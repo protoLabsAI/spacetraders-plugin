@@ -165,7 +165,12 @@ def reconcile(prev: dict | None, partition: dict, ranked: list, *, route_strikes
             routes_by_key[k] = a["route"]
     active = None
     if counts:
-        active = routes_by_key[max(counts, key=lambda k: counts[k])]
+        # Count ties break by route RANK, not dict insertion order — the (demoted) lead
+        # is inserted first, so insertion order would flip the probes onto its worse
+        # cooldown route for the whole cooldown. Off-ranking routes sort last.
+        rank_of = {_route_key(r): i for i, r in enumerate(ranked)}
+        best = min(counts, key=lambda k: (-counts[k], rank_of.get(k, len(ranked))))
+        active = routes_by_key[best]
     elif ranked:
         active = ranked[0]
 

@@ -226,3 +226,18 @@ def test_unclaimed_rank_when_every_route_is_held_or_none_ranked():
     assert plan.unclaimed_rank({}, []) == 0                # no plan / no routes → best rank
     # a HELD stale route (not in the fresh ranking) claims nothing
     assert plan.unclaimed_rank({"H1": {"role": "trade", "route": R2}}, [R1]) == 0
+
+
+def test_active_route_tie_breaks_by_rank_not_by_the_demoted_lead():
+    # A demoted lead (reconciled FIRST) trades R2 while H1 holds top-ranked R1 — a 1-1
+    # count tie. Insertion order would crown the lead's worse route and flip both probes
+    # onto its endpoints for the whole cooldown; rank must win the tie instead.
+    part = _partition(traders=["LEAD", "H1"], probes=["P1", "P2"])
+    p1 = plan.reconcile(plan.note_contract_struck(plan.reconcile({}, part, [R1, R2]), True),
+                        part, [R1, R2])
+    p2 = plan.reconcile(plan.note_contract_struck(p1, True), part, [R1, R2])
+    assert p2["ships"]["LEAD"]["role"] == "trade" and p2["ships"]["LEAD"]["route"] == R2
+    assert p2["ships"]["H1"]["route"] == R1
+    assert p2["active"] == R1                              # rank breaks the 1-1 tie
+    stations = {p2["ships"]["P1"]["station"], p2["ships"]["P2"]["station"]}
+    assert stations == {R1["buy_at"], R1["sell_at"]}
