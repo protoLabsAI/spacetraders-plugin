@@ -554,38 +554,53 @@ async def _sell_all_here(sym: str, *, log=None) -> tuple:
 
 
 async def _reroute_or_jettison(sym: str, market: str, refused: dict, *,
-                               must_trade: set, allow_reroute: bool, log=None) -> tuple:
+                               must_trade: set, allow_reroute: bool,
+                               buyers: dict, log=None) -> tuple:
     """Bounded recovery when the assigned sell market's trade list REFUSED goods (the
-    CE5C trap): ONE side-trip to the nearest in-system market that BUYS them
-    (T._good_markets — importers plus exchange, the same definition the assignment-time
-    _markets_buying pool uses); whatever still can't be sold is jettisoned — a hold of
-    unsellable ore blocks every future extract, so freeing it beats hoarding it. Only
-    ``refused`` goods are ever jettisoned: a good the market LISTS is a sale deferred,
-    not a sale denied, and a haul that never reached a marketplace proves nothing. The
-    same gate applies AT the side-trip market: a good it lists but didn't absorb this
-    visit ([4604] glut) is spared too — when the stop moves there the next visit sells
-    it, and destroying it would be cargo loss at the very buyer we just found.
+    CE5C trap). EVERY refused good first gets a buyer-existence scan (T._good_markets
+    — importers plus exchange, the same definition the assignment-time _markets_buying
+    pool uses), cached per window in ``buyers`` so no good is scanned twice: that scan
+    is the PROOF jettison requires. 'Reroute budget spent' alone must never destroy
+    cargo an in-system market provably takes — mixed tails are the live norm (the
+    incident hold was 15/15 mixed ore) and the tail can be the high-value part. Then
+    at most ONE side-trip per window to the nearest market buying the biggest refused
+    stack. A good whose scan PROVED no buyer anywhere is jettisoned — a hold of
+    unsellable ore blocks every future extract, so freeing it beats hoarding it. A
+    good with a known buyer, or an unproven scan (a transient waypoints-page failure
+    is not evidence — it retries next run), rides along in the hold instead; the
+    loop's zero-progress strike-out bounds the window if held goods wedge it shut.
+    Only ``refused`` goods are recovery candidates: a good the market LISTS is a sale
+    deferred, not a sale denied — the same gate applies AT the side-trip market, so a
+    [4604] glut there is spared too. Any failure ON the side-trip itself (drift-cap
+    REFUSED travel, a dock/sell error at the buyer — one exhausted 429 retry was
+    enough live) returns ok=False with NOTHING jettisoned: the failure happened at
+    the very market that buys the haul, and destroying it there would convert a
+    transient into total loss.
     Returns ``(extra_credits, new_market | None, ok, spent)``. ``new_market`` proposes
     moving the standing sell stop and is set ONLY when the side-trip market also trades
     everything in ``must_trade`` (the yield goods the assigned market WAS buying) —
-    without that gate a 3-unit tail hijacks the stop and every later run jettisons the
-    primary ore the assigned market still buys. ``spent`` says the window's reroute
-    budget was consumed — by the ATTEMPT, not the success: a system with no buyer would
-    otherwise re-run the full market scan (~a page of GETs per good) on every mining
-    run, the exact rate-budget leak this guard exists to stop. ok=False ⇒ even jettison
-    failed, and the caller bails out for the window exactly like the extract-rejection
-    guard — never an unbounded retry storm."""
+    without that gate a 3-unit tail hijacks the stop and every later run strands the
+    primary ore the assigned market still buys. ``spent`` says the window's side-trip
+    was consumed — by the TRIP, not the scans: the ``buyers`` cache already stops the
+    re-scan rate leak (~a page of GETs per good per run) that motivated spending on
+    the attempt, so an attempt that never launched no longer burns the one trip.
+    ok=False ⇒ the side-trip failed or even jettison did, and the caller bails out for
+    the window exactly like the extract-rejection guard — never an unbounded retry
+    storm."""
     extra, new_market, spent, deferred = 0, None, False, set()
+    system = T._system_of(market)
+    for good in refused:
+        if good in buyers:
+            continue
+        try:
+            _, sellers = await T._good_markets(system, good)   # importers/exchangers pay
+        except C.SpaceTradersError:
+            continue        # unproven — spared below, and the scan retries next run
+        buyers[good] = [w for w in sellers if w != market]
     if allow_reroute:
-        spent = True
-        system = T._system_of(market)
-        # Biggest stack first — the one reroute should recover the most cargo it can.
+        # Biggest stack first — the one side-trip should recover the most cargo it can.
         for good in sorted(refused, key=refused.get, reverse=True):
-            try:
-                _, sellers = await T._good_markets(system, good)   # importers/exchangers pay
-            except C.SpaceTradersError:
-                continue
-            sellers = [w for w in sellers if w != market]
+            sellers = buyers.get(good) or []
             if not sellers:
                 continue
             target = sellers[0]
@@ -595,35 +610,42 @@ async def _reroute_or_jettison(sym: str, market: str, refused: dict, *,
                     target = min(dists)[1]
                 except C.SpaceTradersError:
                     pass
+            spent = True
             if log:
                 log(f"{sym}: {market} won't buy {good} — side-trip to {target} (buys it)")
-            if await travel_to(sym, target, log=log):
+            if not await travel_to(sym, target, log=log):
+                if log:
+                    log(f"{sym}: couldn't reach side-trip buyer {target} — "
+                        f"stopping for the window (haul kept)")
+                return extra, None, False, spent
+            try:
+                await C.call("POST", f"/my/ships/{sym}/dock")
+                extra, _, t_kept = await _sell_all_here(sym, log=log)
+                deferred = set(t_kept)   # listed HERE, just not absorbed — spare below
+                # Adopt the target as the standing stop only if it covers every
+                # good the assigned market was buying from this yield — else this
+                # stays a side-trip and the loop returns to the assigned market.
                 try:
-                    await C.call("POST", f"/my/ships/{sym}/dock")
-                    extra, _, t_kept = await _sell_all_here(sym, log=log)
-                    deferred = set(t_kept)   # listed HERE, just not absorbed — spare below
-                    # Adopt the target as the standing stop only if it covers every
-                    # good the assigned market was buying from this yield — else this
-                    # stays a side-trip and the loop returns to the assigned market.
-                    try:
-                        tm = await C.call("GET",
-                                          f"/systems/{system}/waypoints/{target}/market")
-                        if must_trade <= _traded_symbols(tm):
-                            new_market = target
-                    except C.SpaceTradersError:
-                        pass
-                    # Decision-logged, not just narrated: the DecisionLog tail is what the
-                    # window's lesson synthesis distills, so the KB learns which markets
-                    # refuse which goods — the narrative log dies with the window.
-                    DLOG.record("sell-guard",
-                                f"{sym}: {market} refused {good} — "
-                                + (f"sell stop moved to {target}" if new_market else
-                                   f"sold at {target}, stop stays {market} (it buys goods "
-                                   f"{target} doesn't)"))
-                except C.SpaceTradersError as e:
-                    if log:
-                        log(f"{sym}: reroute sell at {target} failed — {e}")
-            break                              # ONE attempt, win or lose — bounded
+                    tm = await C.call("GET",
+                                      f"/systems/{system}/waypoints/{target}/market")
+                    if must_trade <= _traded_symbols(tm):
+                        new_market = target
+                except C.SpaceTradersError:
+                    pass
+                # Decision-logged, not just narrated: the DecisionLog tail is what the
+                # window's lesson synthesis distills, so the KB learns which markets
+                # refuse which goods — the narrative log dies with the window.
+                DLOG.record("sell-guard",
+                            f"{sym}: {market} refused {good} — "
+                            + (f"sell stop moved to {target}" if new_market else
+                               f"sold at {target}, stop stays {market} (it buys goods "
+                               f"{target} doesn't)"))
+            except C.SpaceTradersError as e:
+                if log:
+                    log(f"{sym}: reroute sell at {target} failed — {e} "
+                        f"(stopping for the window, haul kept)")
+                return extra, None, False, spent
+            break                              # ONE trip, win or lose — bounded
     ok = True
     for good in list(refused):
         if good in deferred:
@@ -635,13 +657,24 @@ async def _reroute_or_jettison(sym: str, market: str, refused: dict, *,
         left = await _held(sym, good)
         if left <= 0:
             continue
+        if good not in buyers or buyers[good]:
+            # A known in-system buyer — or no proof there isn't one — spares the good:
+            # jettison is reserved for scan-proven no-buyer cargo. It rides along; if
+            # held goods wedge the hold shut, the strike-out ends the window haul-intact.
+            if log:
+                why = (f"{buyers[good][0]} buys it" if buyers.get(good)
+                       else "buyer scan unproven")
+                log(f"{sym}: holding {left}×{good} ({why}) — jettison needs a "
+                    f"scan-proven no-buyer")
+            continue
         try:
             await C.call("POST", f"/my/ships/{sym}/jettison",
                          json={"symbol": good, "units": left})
             DLOG.record("sell-guard",
-                        f"{sym}: jettisoned {left}×{good} — {market} refused it, no buyer secured")
+                        f"{sym}: jettisoned {left}×{good} — {market} refused it and the "
+                        f"buyer scan proved no in-system market takes it")
             if log:
-                log(f"{sym}: jettisoned {left}×{good} — no reachable market buys it "
+                log(f"{sym}: jettisoned {left}×{good} — no in-system market buys it "
                     f"(freeing the hold so extraction can continue)")
         except C.SpaceTradersError as e:
             ok = False
@@ -650,10 +683,12 @@ async def _reroute_or_jettison(sym: str, market: str, refused: dict, *,
     return extra, new_market, ok, spent
 
 
-async def _sell_stop(sym: str, market: str, *, allow_reroute: bool, log=None) -> tuple:
+async def _sell_stop(sym: str, market: str, *, allow_reroute: bool, buyers: dict,
+                     log=None) -> tuple:
     """Dock + sell the haul at ``market``; goods its trade list REFUSES enter the
     bounded recovery — goods it lists but didn't absorb ride along for the next visit.
-    Shared by the mining and siphon loops (identical trap, identical fix). Returns
+    Shared by the mining and siphon loops (identical trap, identical fix). ``buyers``
+    is the loop's per-window buyer-scan cache. Returns
     ``(credits, new_market | None, ok, reroute_spent)``."""
     await C.call("POST", f"/my/ships/{sym}/dock")
     # Snapshot the yield BEFORE selling: the goods this market trades from it (sold or
@@ -667,7 +702,7 @@ async def _sell_stop(sym: str, market: str, *, allow_reroute: bool, log=None) ->
         return earned, None, True, False
     extra, new_market, ok, spent = await _reroute_or_jettison(
         sym, market, refused, must_trade=haul - set(refused),
-        allow_reroute=allow_reroute, log=log)
+        allow_reroute=allow_reroute, buyers=buyers, log=log)
     return earned + extra, new_market, ok, spent
 
 
@@ -680,16 +715,22 @@ async def _mining_loop(sym: str, deadline: float, asteroid: str, market: str, *,
     was the J58 case (a pinned light-hauler 'extracting' at a marketplace, looping on 3001).
     The SELL side is guarded too (the CE5C trap — a market that doesn't buy the ore left the
     hold full, so extraction skipped and the loop replayed sell-400s until the deadline):
-    goods the market's trade list refuses get ONE reroute to a buying market, else a jettison,
-    else a clean bail — while listed-but-unabsorbed goods stay held for the next visit, and an
-    unreachable sell market ends the window with the haul intact (selling from the rock is the
-    same 400-spam trap, and cargo the market DOES buy must never be destroyed over travel)."""
+    goods the market's trade list refuses get ONE reroute to a buying market, a jettison only
+    when a per-good buyer scan PROVED no in-system market takes them, else a clean bail —
+    while listed-but-unabsorbed goods stay held for the next visit, and an unreachable sell
+    market ends the window with the haul intact (selling from the rock is the same 400-spam
+    trap, and cargo the market DOES buy must never be destroyed over travel). A zero-progress
+    strike-out closes the last spin path: a market that lists the ore but never absorbs it
+    (or one whose data can't be read) produces sell stops that neither earn nor shrink the
+    hold — three straight of those end the window, haul kept, instead of replaying rejected
+    sells until the deadline (the CE5C shape with the refusal check passed)."""
     if not R.can_mine(await _ship(sym)):
         if log:
             log(f"{sym}: no mining mount — can't mine (pin a mining-capable ship instead)")
         return f"{sym} has no mining laser — skipped mining"
-    runs, earned = 0, 0
+    runs, earned, stalls = 0, 0, 0
     rerouted = False   # one sell-reroute per window — bounded recovery, not a wander
+    buyers: dict = {}  # good → in-system seller wps: the window's buyer-scan proof cache
     while _now() < deadline:
         if not await travel_to(sym, asteroid, log=log):   # never extract unless we REACHED the rock
             if log:
@@ -715,9 +756,11 @@ async def _mining_loop(sym: str, deadline: float, asteroid: str, market: str, *,
                 log(f"{sym}: couldn't reach sell market {market} — stopping mining (haul kept)")
             return (f"could not reach sell market {market} — stopping mining "
                     f"({runs} run(s), +{earned:,} cr)")
-        got, new_market, ok, spent = await _sell_stop(sym, market, allow_reroute=not rerouted, log=log)
+        units_before = (await _ship(sym))["cargo"]["units"]
+        got, new_market, ok, spent = await _sell_stop(sym, market, allow_reroute=not rerouted,
+                                                      buyers=buyers, log=log)
         earned += got
-        rerouted = rerouted or spent   # the attempt spends the budget, not the success
+        rerouted = rerouted or spent   # the trip spends the budget; buyer scans are cached
         if new_market:
             # The reroute found a buyer that covers everything this market was buying
             # too — sell THERE for the rest of the window instead of re-tripping the
@@ -725,9 +768,20 @@ async def _mining_loop(sym: str, deadline: float, asteroid: str, market: str, *,
             # only proposes the move when nothing sellable is lost by it.)
             market = new_market
         if not ok:
-            return (f"{sym} stuck with unsellable cargo at {market} — stopping mining "
-                    f"({runs} run(s), +{earned:,} cr)")
+            return (f"{sym} sell recovery failed at {market} — stopping mining "
+                    f"({runs} run(s), +{earned:,} cr, haul kept where possible)")
         runs += 1
+        # Progress is measured on the HOLD, not the log: a stop that neither earned
+        # credits nor shrank the hold (sold or jettisoned) is a stall. Gluts are
+        # documented-normal and usually clear, so THREE straight stalls — not one —
+        # end the window, haul kept, instead of replaying rejected sells to deadline.
+        if got > 0 or (await _ship(sym))["cargo"]["units"] < units_before:
+            stalls = 0
+        else:
+            stalls += 1
+            if stalls >= 3:
+                return (f"no sell progress at {market} for {stalls} straight runs — "
+                        f"stopping mining ({runs} run(s), +{earned:,} cr, haul kept)")
         if log:
             log(f"{sym}: mining run {runs} done (+{earned:,} cr total)")
     return f"{runs} mining run(s), +{earned:,} cr"
@@ -735,14 +789,16 @@ async def _mining_loop(sym: str, deadline: float, asteroid: str, market: str, *,
 
 async def _siphon_loop(sym: str, deadline: float, giant: str, market: str, *, log=None) -> str:
     """A siphon ship: fill the hold at a gas giant, sell at a market, repeat. Guarded exactly
-    like _mining_loop — no gas-siphon mount, an unreachable giant, a rejected siphon, or an
-    unsellable haul (the CE5C trap) all bail/recover cleanly instead of spamming the rate budget."""
+    like _mining_loop — no gas-siphon mount, an unreachable giant, a rejected siphon, an
+    unsellable haul (the CE5C trap), or a market that never absorbs the gas (the zero-progress
+    strike-out) all bail/recover cleanly instead of spamming the rate budget."""
     if not R.can_siphon(await _ship(sym)):
         if log:
             log(f"{sym}: no gas-siphon mount — can't siphon (pin a siphon-capable ship instead)")
         return f"{sym} has no gas siphon — skipped siphoning"
-    runs, earned = 0, 0
+    runs, earned, stalls = 0, 0, 0
     rerouted = False   # one sell-reroute per window — bounded recovery, not a wander
+    buyers: dict = {}  # good → in-system seller wps: the window's buyer-scan proof cache
     while _now() < deadline:
         if not await travel_to(sym, giant, log=log):
             if log:
@@ -764,15 +820,26 @@ async def _siphon_loop(sym: str, deadline: float, giant: str, market: str, *, lo
                 log(f"{sym}: couldn't reach sell market {market} — stopping siphon (haul kept)")
             return (f"could not reach sell market {market} — stopping siphon "
                     f"({runs} run(s), +{earned:,} cr)")
-        got, new_market, ok, spent = await _sell_stop(sym, market, allow_reroute=not rerouted, log=log)
+        units_before = (await _ship(sym))["cargo"]["units"]
+        got, new_market, ok, spent = await _sell_stop(sym, market, allow_reroute=not rerouted,
+                                                      buyers=buyers, log=log)
         earned += got
-        rerouted = rerouted or spent   # the attempt spends the budget, not the success
+        rerouted = rerouted or spent   # the trip spends the budget; buyer scans are cached
         if new_market:
             market = new_market
         if not ok:
-            return (f"{sym} stuck with unsellable cargo at {market} — stopping siphon "
-                    f"({runs} run(s), +{earned:,} cr)")
+            return (f"{sym} sell recovery failed at {market} — stopping siphon "
+                    f"({runs} run(s), +{earned:,} cr, haul kept where possible)")
         runs += 1
+        # Same strike-out as the mining loop: three sell stops that neither earn nor
+        # shrink the hold end the window, haul kept — never a rejected-sell replay.
+        if got > 0 or (await _ship(sym))["cargo"]["units"] < units_before:
+            stalls = 0
+        else:
+            stalls += 1
+            if stalls >= 3:
+                return (f"no sell progress at {market} for {stalls} straight runs — "
+                        f"stopping siphon ({runs} run(s), +{earned:,} cr, haul kept)")
         if log:
             log(f"{sym}: siphon run {runs} done (+{earned:,} cr total)")
     return f"{runs} siphon run(s), +{earned:,} cr"

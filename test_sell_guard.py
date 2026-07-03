@@ -7,16 +7,22 @@ These prove the layers of the fix: _sell_all_here only offers goods the market
 TRADES and splits leftovers by cause (REFUSED by the trade list vs listed-but-kept),
 the mining/siphon loops side-trip ONCE to an in-system buyer — adopting it as the
 standing stop only when it covers everything the assigned market was buying —
-jettison ONLY trade-list-refused goods when no buyer exists, bail cleanly (bounded
-API calls) when even that fails, and never sell/recover at all when the sell market
-was never reached — plus the assignment-time picker preferring markets that buy the
-yield, with 'buys' meaning imports∪exchange at assignment AND reroute time alike.
+jettison ONLY goods whose per-good buyer scan (cached for the window) PROVED no
+in-system market takes them (a known buyer or an unproven scan holds the good
+instead), never jettison on a side-trip failure (a transient at the very market
+that buys the haul must not destroy it — the loop bails, haul kept), bail cleanly
+(bounded API calls) when even jettison fails, strike out after three sell stops
+that neither earn nor shrink the hold (the listed-but-never-absorbed / unreadable-
+market spins), and never sell/recover at all when the sell market was never reached
+— plus the assignment-time picker preferring markets that buy the yield, with
+'buys' meaning imports∪exchange at assignment AND reroute time alike.
 """
 
 from __future__ import annotations
 
 import asyncio
 import importlib
+import itertools
 from pathlib import Path
 
 import pytest
@@ -249,7 +255,7 @@ def test_mining_loop_bails_cleanly_when_even_jettison_fails(mods, monkeypatch):
 
     res = asyncio.run(fleet._mining_loop(SHIP, 1e9, AST, BAD_MKT))
 
-    assert "stuck with unsellable cargo" in res
+    assert "sell recovery failed" in res
     sell_posts = [p for m, p in game.calls if m == "POST" and p.endswith("/sell")]
     assert sell_posts == []                                  # the CE5C regression: no sell-400 spam
     assert len(game.calls) < 25                              # bounded work, not a retry storm
@@ -284,8 +290,10 @@ class MixedExtractor:
 def test_tail_reroute_does_not_hijack_the_sell_stop(mods, monkeypatch):
     """Assigned market buys the PRIMARY ore (12/15 of every haul); a 3-unit tail good
     triggers the one reroute to a market that does NOT buy the primary. The stop must
-    NOT move — otherwise every later run would jettison the primary yield the assigned
-    market still buys, losing the window's whole revenue stream to a minor tail."""
+    NOT move — otherwise every later run would strand the primary yield the assigned
+    market still buys, losing the window's whole revenue stream to a minor tail. And
+    once the trip budget is spent, the tail — whose buyer was PROVEN in run 1 — must
+    ride along, never be jettisoned: 'budget spent' is not 'no buyer exists'."""
     fleet, client = mods
     tail_mkt = "X1-FX92-TAIL"
     game = FakeGame({"COPPER_ORE": 12, "AMMONIA_ICE": 3},
@@ -310,9 +318,11 @@ def test_tail_reroute_does_not_hijack_the_sell_stop(mods, monkeypatch):
     copper = [(w, u) for w, g, u in game.sells if g == "COPPER_ORE"]
     assert copper == [(BAD_MKT, 12), (BAD_MKT, 12)]
     assert dests == [AST, BAD_MKT, tail_mkt, AST, BAD_MKT]   # returned to the assigned stop
-    # ...the tail sold on the one side-trip, then (budget spent) is jettisoned — never COPPER.
+    # ...the tail sold on the one side-trip, then (budget spent, buyer KNOWN) is HELD.
     assert (tail_mkt, "AMMONIA_ICE", 3) in game.sells
-    assert game.jettisons == [("AMMONIA_ICE", 3)]
+    assert game.jettisons == []                              # a proven buyer bars the airlock
+    assert game.cargo["AMMONIA_ICE"] == 3                    # rides along for the next window
+    assert game.scans == ["AMMONIA_ICE"]                     # run 2 reused the cached scan
 
 
 def test_reroute_moves_the_stop_when_the_buyer_covers_the_whole_yield(mods, monkeypatch):
@@ -397,6 +407,200 @@ def test_unreachable_sell_market_bails_with_the_haul_intact(mods, monkeypatch):
     assert [p for m, p in game.calls if m == "POST" and p.endswith("/sell")] == []
     assert game.jettisons == []
     assert game.cargo["COPPER_ORE"] == 15                    # the haul survives the window
+
+
+# ── a side-trip failure never falls through to jettison ─────────────────────────────
+
+
+class DockFailsAtBuyer(FakeGame):
+    """One transient failure at the side-trip buyer — the live 429-storm shape."""
+
+    async def call(self, method, path, **kw):
+        if path.endswith("/dock") and self.wp == BUYER:
+            raise self.err("[429] rate limit exceeded (retries exhausted)")
+        return await super().call(method, path, **kw)
+
+
+def test_one_dock_failure_at_the_buyer_never_jettisons_the_haul(mods, monkeypatch):
+    """The reroute reached the buyer but the dock POST fails once. The haul must NOT
+    fall through to the jettison pass — that would destroy the cargo AT the very
+    market that provably buys it. The loop bails for the window, hold intact."""
+    fleet, client = mods
+    game = DockFailsAtBuyer({"COPPER_ORE": 15}, {BAD_MKT: FUEL_ONLY, BUYER: ORE_BUYER},
+                            err=client.SpaceTradersError)
+    _wire(fleet, monkeypatch, game, sellers=[BUYER])
+
+    res = asyncio.run(fleet._mining_loop(SHIP, 10.0, AST, BAD_MKT))
+
+    assert "sell recovery failed" in res
+    assert game.jettisons == []                              # nothing destroyed at its buyer
+    assert game.sells == []
+    assert game.cargo["COPPER_ORE"] == 15                    # the haul survives the transient
+    assert len(game.calls) < 25                              # a clean bail, not a retry storm
+
+
+def test_refused_travel_to_the_buyer_never_jettisons_the_haul(mods, monkeypatch):
+    """travel_to(target) returns False (drift-cap REFUSED — routine for a low-fuel
+    drone): the buyer is KNOWN to exist, only this leg failed. Jettisoning here would
+    destroy a sellable haul over travel — the loop must bail with the hold intact."""
+    fleet, client = mods
+    game = FakeGame({"COPPER_ORE": 15}, {BAD_MKT: FUEL_ONLY, BUYER: ORE_BUYER},
+                    err=client.SpaceTradersError)
+    monkeypatch.setattr(fleet.C, "call", game.call)
+    game.scans = []
+
+    async def travel(sym, dest, *, max_hops=12, log=None):
+        if dest == BUYER:
+            return False                                     # REFUSED — buyer out of range
+        game.wp = dest
+        return True
+
+    async def good_markets(system, good):
+        game.scans.append(good)
+        return [], [BUYER]
+
+    it = iter((0.0, 100.0))
+    monkeypatch.setattr(fleet, "travel_to", travel)
+    monkeypatch.setattr(fleet, "_now", lambda: next(it, 100.0))
+    monkeypatch.setattr(fleet.T, "_good_markets", good_markets)
+
+    res = asyncio.run(fleet._mining_loop(SHIP, 10.0, AST, BAD_MKT))
+
+    assert "sell recovery failed" in res
+    assert game.jettisons == []
+    assert game.cargo["COPPER_ORE"] == 15
+
+
+# ── jettison requires a per-good, scan-proven no-buyer ──────────────────────────────
+
+
+def test_every_refused_good_gets_its_own_buyer_check(mods, monkeypatch):
+    """Two refused goods: the biggest stack has a buyer (side-trip sells it), the tail
+    scans to NO seller anywhere — only the tail is jettisoned, and only after ITS OWN
+    scan proved no buyer. No refused good ever skips the existence check."""
+    fleet, client = mods
+    game = FakeGame({"COPPER_ORE": 12, "AMMONIA_ICE": 3},
+                    {BAD_MKT: FUEL_ONLY, BUYER: ORE_BUYER}, err=client.SpaceTradersError)
+    _wire(fleet, monkeypatch, game)
+
+    async def good_markets(system, good):
+        game.scans.append(good)
+        return [], [BUYER] if good == "COPPER_ORE" else []
+
+    monkeypatch.setattr(fleet.T, "_good_markets", good_markets)
+
+    res = asyncio.run(fleet._mining_loop(SHIP, 10.0, AST, BAD_MKT))
+
+    assert res.startswith("1 mining run(s)")
+    assert game.scans == ["COPPER_ORE", "AMMONIA_ICE"]       # BOTH goods got the check
+    assert (BUYER, "COPPER_ORE", 12) in game.sells
+    assert game.jettisons == [("AMMONIA_ICE", 3)]            # proven no-buyer — and only it
+
+
+def test_budget_spent_tail_with_a_known_buyer_is_held_not_jettisoned(mods, monkeypatch):
+    """The pure-trap + mixed-yield shape: the assigned market buys NOTHING, the stop
+    moves to a copper-only buyer (must_trade=∅ makes adoption legal), and the AMMONIA
+    tail — whose buyer was proven in run 1 — is refused on every later run with the
+    trip budget spent. It must ride along run after run, never be destroyed: 'budget
+    spent' is a weaker fact than 'no buyer exists' and only the latter may jettison."""
+    fleet, client = mods
+    tail_mkt = "X1-FX92-TAIL"
+    game = FakeGame({"COPPER_ORE": 12, "AMMONIA_ICE": 3},
+                    {BAD_MKT: FUEL_ONLY, BUYER: ORE_BUYER,
+                     tail_mkt: {"imports": [{"symbol": "AMMONIA_ICE"}],
+                                "exports": [], "exchange": []}},
+                    err=client.SpaceTradersError)
+    dests = _wire(fleet, monkeypatch, game, clock=(0.0, 1.0, 2.0, 3.0, 100.0))
+
+    async def good_markets(system, good):
+        game.scans.append(good)
+        return [], [tail_mkt] if good == "AMMONIA_ICE" else [BUYER]
+
+    monkeypatch.setattr(fleet.T, "_good_markets", good_markets)
+    monkeypatch.setattr(fleet.T, "st_extract",
+                        MixedExtractor(game, {"COPPER_ORE": 12, "AMMONIA_ICE": 3}))
+
+    res = asyncio.run(fleet._mining_loop(SHIP, 10.0, AST, BAD_MKT))
+
+    assert res.startswith("3 mining run(s)")
+    assert game.jettisons == []                              # the known-buyer tail SURVIVES
+    copper = [(w, u) for w, g, u in game.sells if g == "COPPER_ORE"]
+    assert copper == [(BUYER, 12), (BUYER, 12)]              # the adopted stop keeps earning
+    assert game.cargo["AMMONIA_ICE"] == 3                    # held, not destroyed
+    assert game.scans == ["COPPER_ORE", "AMMONIA_ICE"]       # scanned once each, then cached
+    assert dests == [AST, BAD_MKT, BUYER, AST, BUYER, AST, BUYER]
+
+
+def test_transient_buyer_scan_failure_spares_the_haul_then_recovers(mods, monkeypatch):
+    """T._good_markets fails once (a waypoints-page 429): that is NOT proof of no
+    buyer, so nothing is jettisoned — and because only a launched trip spends the
+    budget, run 2's retried scan finds the buyer and the side-trip sells the haul."""
+    fleet, client = mods
+    game = FakeGame({"COPPER_ORE": 15}, {BAD_MKT: FUEL_ONLY, BUYER: ORE_BUYER},
+                    err=client.SpaceTradersError)
+    _wire(fleet, monkeypatch, game, clock=(0.0, 1.0, 100.0))
+
+    async def good_markets(system, good):
+        game.scans.append(good)
+        if len(game.scans) == 1:
+            raise client.SpaceTradersError("[429] rate limit exceeded")
+        return [], [BUYER]
+
+    monkeypatch.setattr(fleet.T, "_good_markets", good_markets)
+
+    res = asyncio.run(fleet._mining_loop(SHIP, 10.0, AST, BAD_MKT))
+
+    assert res.startswith("2 mining run(s)")
+    assert game.jettisons == []                              # an unproven scan never destroys
+    assert game.sells == [(BUYER, "COPPER_ORE", 15)]         # run 2 recovered the whole haul
+    assert game.scans == ["COPPER_ORE", "COPPER_ORE"]        # failed once, retried once
+
+
+# ── the zero-progress strike-out: no spin survives the refusal check ─────────────────
+
+
+def test_listed_but_never_absorbing_market_strikes_out(mods, monkeypatch):
+    """A market that LISTS the ore but never absorbs a unit (every sell [4604]s — a
+    glut that won't clear): refused stays empty so no reroute/jettison ever arms, but
+    three straight sell stops with no credits and no hold shrink end the window —
+    haul kept, a handful of probing sell POSTs, no replay until the deadline (the
+    CE5C shape with the refusal check passed)."""
+    fleet, client = mods
+    mkt = {"tradeGoods": [{"symbol": "COPPER_ORE", "tradeVolume": 5}],
+           "imports": [{"symbol": "COPPER_ORE"}], "exports": [], "exchange": []}
+    game = FakeGame({"COPPER_ORE": 15}, {BAD_MKT: mkt},
+                    err=client.SpaceTradersError, sell_cap=0)
+    _wire(fleet, monkeypatch, game, sellers=[BAD_MKT])
+    counter = itertools.count()
+    monkeypatch.setattr(fleet, "_now", lambda: float(next(counter)))
+
+    res = asyncio.run(fleet._mining_loop(SHIP, 1e9, AST, BAD_MKT))
+
+    assert "no sell progress" in res
+    rejected = [p for m, p in game.calls if m == "POST" and p.endswith("/sell")]
+    assert len(rejected) == 3                                # one probing chunk per run, thrice
+    assert game.jettisons == []
+    assert game.cargo["COPPER_ORE"] == 15                    # the haul survives the strike-out
+
+
+def test_unreadable_sell_market_strikes_out(mods, monkeypatch):
+    """The market GET fails every visit (no marketplace data at sell_wp): traded=None
+    means every rejected sell lands in `kept` and no refusal evidence ever forms —
+    the strike-out is the only guard left, and it must end the window instead of
+    replaying full-inventory sell-400s run after run."""
+    fleet, client = mods
+    game = FakeGame({"COPPER_ORE": 15}, {}, err=client.SpaceTradersError)
+    _wire(fleet, monkeypatch, game)
+    counter = itertools.count()
+    monkeypatch.setattr(fleet, "_now", lambda: float(next(counter)))
+
+    res = asyncio.run(fleet._mining_loop(SHIP, 1e9, AST, BAD_MKT))
+
+    assert "no sell progress" in res
+    rejected = [p for m, p in game.calls if m == "POST" and p.endswith("/sell")]
+    assert len(rejected) == 3
+    assert game.jettisons == []                              # no proof — nothing destroyed
+    assert game.cargo["COPPER_ORE"] == 15
 
 
 def test_good_markets_sell_side_includes_exchange(mods, monkeypatch):
