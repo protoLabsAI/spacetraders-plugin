@@ -1,9 +1,11 @@
-"""watches.py pure predicates — host-free (like roles/analysis): the tripwire logic
-must be right BEFORE it's wired to live verifiers, because a wrong tripwire either
-cries wolf (wakes the agent for nothing) or sleeps through the incident it exists for."""
+"""watches.py pure predicates + client.py's API error tally — host-free (like
+roles/analysis): the tripwire logic must be right BEFORE it's wired to live verifiers,
+because a wrong tripwire either cries wolf (wakes the agent for nothing) or sleeps
+through the incident it exists for."""
 
 from __future__ import annotations
 
+import client as C
 import watches as W
 
 
@@ -119,6 +121,86 @@ def test_best_margin_handles_empty_and_zero_buy():
     assert W.best_margin_pct([{"buy_price": 0, "profit_per_unit": 5}]) == 0.0
 
 
+# ── API error tally (client.py) ──────────────────────────────────────────────────────
+
+def test_tally_records_non_429_errors_only():
+    C._API_ERRORS.clear()
+    C.record_api_error("GET", "/my/ships", 429)                       # backoff — not a defect
+    C.record_api_error("GET", "/systems/X1-AB/waypoints", 422, ts=1.0)
+    C.record_api_error("GET", "/systems/X1-AB/waypoints", 422, ts=2.0)
+    assert C.api_error_stats(window_s=60.0, now=3.0) == {
+        ("GET /systems/{system}/waypoints", 422): 2}
+
+
+def test_template_collapses_ids_but_not_collections():
+    # The 157×422 incident was ONE broken request shape across many ships/waypoints —
+    # per-id keys would have split it below any sane floor.
+    assert C.path_template("/my/ships/PROTO-1/navigate") == "/my/ships/{ship}/navigate"
+    assert (C.path_template("/systems/X1-AB12/waypoints/X1-AB12-C3")
+            == "/systems/{system}/waypoints/{waypoint}")
+    assert C.path_template("/my/contracts/clx123/deliver") == "/my/contracts/{contract}/deliver"
+    assert C.path_template("/my/ships") == "/my/ships"   # bare collection: nothing to collapse
+    assert C.path_template("/my/agent") == "/my/agent"
+
+
+def test_window_filtering_drops_old_errors():
+    C._API_ERRORS.clear()
+    C.record_api_error("GET", "/my/agent", 500, ts=1_000.0)
+    C.record_api_error("GET", "/my/agent", 500, ts=2_500.0)
+    assert C.api_error_stats(window_s=1_800.0, now=3_000.0) == {("GET /my/agent", 500): 1}
+
+
+def test_tally_is_bounded():
+    C._API_ERRORS.clear()
+    for i in range(600):
+        C.record_api_error("GET", "/my/agent", 500, ts=float(i))
+    assert len(C._API_ERRORS) == 512
+
+
+# ── api_errors_met ───────────────────────────────────────────────────────────────────
+
+def test_api_errors_met_at_the_floor_names_the_endpoint():
+    met, detail = W.api_errors_met({("GET /systems/{system}/waypoints", 422): 10}, 10)
+    assert met is True
+    assert "422" in detail and "{system}" in detail
+
+
+def test_api_errors_below_floor_and_empty_do_not_trip():
+    assert W.api_errors_met({("GET /my/agent", 500): 9}, 10)[0] is False
+    assert W.api_errors_met({}, 10)[0] is False
+
+
+def test_api_errors_spread_across_endpoints_does_not_pool():
+    # 6 + 6 across two shapes is ambient flake, not one broken request shape.
+    stats = {("GET /my/agent", 500): 6, ("GET /my/ships", 500): 6}
+    assert W.api_errors_met(stats, 10)[0] is False
+
+
+# ── engine_stopped_too_long ──────────────────────────────────────────────────────────
+
+def test_running_engine_clears_the_stop_clock():
+    assert W.engine_stopped_too_long(True, True, 100.0, 5_000.0, 1_800.0) == (False, None)
+
+
+def test_no_token_never_trips():
+    # Fresh install / post-wipe: a stopped engine is the expected state, not an incident.
+    assert W.engine_stopped_too_long(False, False, 100.0, 5_000.0, 1_800.0) == (False, None)
+
+
+def test_first_stopped_sighting_starts_the_clock_without_tripping():
+    assert W.engine_stopped_too_long(False, True, None, 1_000.0, 1_800.0) == (False, 1_000.0)
+
+
+def test_stopped_inside_grace_does_not_trip():
+    # Exactly AT the grace boundary is still inside it (strict >).
+    assert W.engine_stopped_too_long(False, True, 1_000.0, 2_800.0, 1_800.0) == (False, 1_000.0)
+
+
+def test_stopped_past_grace_trips_and_keeps_the_clock():
+    # The live incident: ~an hour STOPPED with 375k idle credits and nothing fired.
+    assert W.engine_stopped_too_long(False, True, 1_000.0, 2_801.0, 1_800.0) == (True, 1_000.0)
+
+
 # ── state + arming (host-free paths) ─────────────────────────────────────────────────
 
 def test_state_roundtrip_and_epoch_clear(tmp_path, monkeypatch):
@@ -148,3 +230,11 @@ def test_every_armed_prompt_names_its_tripwire():
     for spec in W.WATCH_SPECS:
         if spec["run_prompt"]:
             assert spec["watch_id"] in spec["run_prompt"]
+
+
+def test_watch_ids_are_unique_so_arm_all_stays_idempotent():
+    # arm_all replaces by watch_id — a duplicate would silently clobber a sibling, and
+    # an unstable id would DUPLICATE the watch on every re-arm.
+    ids = [s["watch_id"] for s in W.WATCH_SPECS]
+    assert len(ids) == len(set(ids))
+    assert {"st-engine-stopped", "st-api-errors"} <= set(ids)

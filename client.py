@@ -18,6 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
+import time
+from collections import deque
 from pathlib import Path
 
 import httpx
@@ -42,6 +45,49 @@ async def _pace() -> None:
         if wait > 0:
             await asyncio.sleep(wait)
         _last_call_at = asyncio.get_event_loop().time()
+
+
+# ── client-side error tally ─────────────────────────────────────────────────────────
+# A malformed request shape can fail forever, politely, one call at a time — live
+# precedent: 157×422 on ?traits=FUEL_STATION (a waypoint TYPE sent as a trait) over
+# weeks, every error swallowed by a caller's fallback. This tally is the ground truth
+# the st-api-errors tripwire reads: bounded, in-process, one boolean check on the
+# success path. 429s are excluded — rate-limit pushback is normal operation here.
+_API_ERRORS: deque = deque(maxlen=512)
+
+# Collapse the concrete id after a collection segment so retries of the same broken
+# request SHAPE aggregate under one key, not one key per ship/waypoint.
+_ID_SEGMENT = re.compile(r"/(ships|contracts|systems|waypoints|agents|factions)/[^/]+")
+_SINGULAR = {"ships": "ship", "contracts": "contract", "systems": "system",
+             "waypoints": "waypoint", "agents": "agent", "factions": "faction"}
+
+
+def path_template(path: str) -> str:
+    """/my/ships/PROTO-1/navigate → /my/ships/{ship}/navigate (bare collections keep)."""
+    return _ID_SEGMENT.sub(lambda m: f"/{m.group(1)}/{{{_SINGULAR[m.group(1)]}}}", path)
+
+
+def record_api_error(method: str, path: str, status: int, ts: float | None = None) -> None:
+    """Tally one error response. Drops 429s (backoff pressure, not a defect signal)
+    and never raises — a broken tally must not break the call path."""
+    if status == 429:
+        return
+    try:
+        _API_ERRORS.append((ts if ts is not None else time.time(),
+                            f"{method.upper()} {path_template(path)}", int(status)))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def api_error_stats(window_s: float = 1800.0, now: float | None = None) -> dict[tuple[str, int], int]:
+    """Aggregated error counts by (endpoint template, status) inside the window —
+    what the st-api-errors verifier reads. ``now`` is injectable for tests."""
+    cutoff = (now if now is not None else time.time()) - window_s
+    stats: dict[tuple[str, int], int] = {}
+    for ts, endpoint, status in list(_API_ERRORS):   # snapshot: appends never race the scan
+        if ts >= cutoff:
+            stats[(endpoint, status)] = stats.get((endpoint, status), 0) + 1
+    return stats
 
 
 class SpaceTradersError(Exception):
@@ -229,6 +275,8 @@ async def call(
             if resp.status_code == 429 and attempt < 3:
                 await asyncio.sleep(float(resp.headers.get("Retry-After", "1")) + 0.2)
                 continue
+            if not resp.is_success:
+                record_api_error(method, path, resp.status_code)
             try:
                 body = resp.json()
             except ValueError:

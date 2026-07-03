@@ -1,7 +1,7 @@
 """register() smoke — the full contribution set, host-only (testkit).
 
 The pure suites prove the predicates; THIS proves the wiring: ``register(FakeRegistry)``
-must contribute every seam the manifest and docs/sdk-round2.md claim — eight goal
+must contribute every seam the manifest and docs/sdk-round2.md claim — eleven goal
 verifiers, watch hooks, own-bus subscriptions, routers (dashboard + gated data + the
 test-connection route), crew subagents, and the toolset. Plus the two verifiers whose
 logic spans an API call + persisted state (drawdown, reset_detected), run end-to-end
@@ -26,7 +26,7 @@ EXPECTED_VERIFIERS = {
     "spacetraders:credits", "spacetraders:fleet_size", "spacetraders:cargo_capacity",
     "spacetraders:net_worth", "spacetraders:drawdown", "spacetraders:reset_detected",
     "spacetraders:contract_deadline", "spacetraders:opportunity",
-    "spacetraders:charted_count",
+    "spacetraders:charted_count", "spacetraders:api_errors", "spacetraders:engine_stopped",
 }
 
 
@@ -114,6 +114,47 @@ def test_reset_verifier_baselines_then_trips_and_rolls_epoch(pkg, reg, tmp_path,
 
     res = asyncio.run(verify({"args": {}}, None))  # same epoch again → no re-trip storm
     assert res.met is False
+
+
+def test_engine_stopped_verifier_persists_clock_and_trips(pkg, reg, tmp_path, monkeypatch):
+    import importlib
+    import time as _time
+
+    watches = importlib.import_module(f"{pkg.__name__}.watches")
+    fleet = importlib.import_module(f"{pkg.__name__}.fleet")
+    client = importlib.import_module(f"{pkg.__name__}.client")
+    monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "state.json")
+    monkeypatch.setattr(client, "load_token", lambda: "tok")
+    monkeypatch.setattr(fleet, "ops_status", lambda: {"running": False})
+    verify = reg.verifiers["spacetraders:engine_stopped"]
+    spec = {"args": {"min_stopped_s": 1800.0}}
+
+    res = asyncio.run(verify(spec, None))            # first stopped sighting: clock starts
+    assert res.met is False
+    assert watches.load_state()["engine_stopped_since"] > 0
+
+    watches.save_state({"engine_stopped_since": _time.time() - 3_600})
+    res = asyncio.run(verify(spec, None))            # the idle-hour incident shape
+    assert res.met is True and "stopped for" in res.reason
+
+    monkeypatch.setattr(fleet, "ops_status", lambda: {"running": True})
+    res = asyncio.run(verify(spec, None))            # running again → clock cleared
+    assert res.met is False
+    assert "engine_stopped_since" not in watches.load_state()
+
+
+def test_api_errors_verifier_reads_the_client_tally(pkg, reg):
+    import importlib
+
+    client = importlib.import_module(f"{pkg.__name__}.client")
+    client._API_ERRORS.clear()
+    for _ in range(10):
+        client.record_api_error("GET", "/systems/X1-AB/waypoints", 422)
+    res = asyncio.run(reg.verifiers["spacetraders:api_errors"](
+        {"args": {"min_count": 10, "window_s": 1800.0}}, None))
+    client._API_ERRORS.clear()                       # don't leak tallies into sibling tests
+    assert res.met is True
+    assert "422" in res.reason and "{system}" in res.reason
 
 
 def test_verifier_api_failure_is_a_readable_miss(reg, pkg, monkeypatch):

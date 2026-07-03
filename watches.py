@@ -1,6 +1,6 @@
 """Tripwire watches (ADR 0067) — the fleet's always-on reflexes.
 
-Five concurrent WATCHes, each ground-truthed by a plugin verifier against the live
+Seven concurrent WATCHes, each ground-truthed by a plugin verifier against the live
 game (never the engine's own story — the strategist taught us self-reports confabulate,
 see docs/engine-rewrite.md). When one trips, its ``run_prompt`` fires as an agent turn
 in the durable Activity thread — the reflex arc is: poll → trip → wake the brain.
@@ -12,6 +12,11 @@ in the durable Activity thread — the reflex arc is: poll → trip → wake the
   (this one never *meets*; it leans on the watch system's stall detector — evidence
   BUCKETS keep credit jitter from defeating it)
 * ``st-opportunity``       — a fresh route with an outsized margin appeared → evaluate
+* ``st-engine-stopped``    — the engine sat STOPPED past a grace period with a token
+  configured → restart or acknowledge (st-flatline only covers "running but earning
+  nothing"; this covers "not running at all" — the hour of 375k idle credits)
+* ``st-api-errors``        — one endpoint keeps failing the same way (client error
+  tally) → diagnose a likely request-shape bug (the 157×422 traits=FUEL_STATION class)
 
 Pure predicate helpers live here (host-free tests, like roles.py); the async verifier
 closures that wrap them with ``client.call`` + ``VerifyResult`` are registered in
@@ -142,6 +147,33 @@ def worth_bucket(worth: int, step: int = 2_000) -> str:
     return f"~{(int(worth) // step) * step:,} cr"
 
 
+def api_errors_met(stats: dict, min_count: int) -> tuple[bool, str]:
+    """(met?, detail). ``stats`` is client.api_error_stats() output — (endpoint template,
+    status) → count inside the window. Met when ANY single pair crosses ``min_count``:
+    one endpoint failing the SAME way over and over is a request-shape bug (precedent:
+    157×422 on ?traits=FUEL_STATION), while the same total spread across endpoints is
+    ambient flake — so pairs never pool."""
+    if not stats:
+        return (False, "no API errors in the window")
+    (endpoint, status), n = max(stats.items(), key=lambda kv: kv[1])
+    detail = f"{n}x HTTP {status} on {endpoint}"
+    return (n >= int(min_count), detail if n >= int(min_count)
+            else f"worst: {detail} (floor {min_count})")
+
+
+def engine_stopped_too_long(running: bool, has_token: bool, stopped_since: float | None,
+                            now: float, min_stopped_s: float) -> tuple[bool, float | None]:
+    """(met?, new_stopped_since). The stop clock starts at the first STOPPED sighting
+    (the verifier persists it — the drawdown idiom: ground truth owns its own history)
+    and clears the moment the engine runs. No token configured means stopped is the
+    EXPECTED state (fresh install / post-wipe), never an incident."""
+    if running or not has_token:
+        return (False, None)
+    if stopped_since is None:
+        return (False, now)
+    return (now - stopped_since > min_stopped_s, stopped_since)
+
+
 def best_margin_pct(routes: list[dict]) -> float:
     """Best margin%% among ranked routes (rank_routes output: buy_price + profit_per_unit)."""
     best = 0.0
@@ -218,6 +250,36 @@ WATCH_SPECS: list[dict] = [
             "Evaluate it against the CURRENT plan (st_report, st_trade_routes): if it beats a "
             "hauler's assigned route meaningfully, retune (st_tune min_margin / st_assign) — "
             "otherwise leave the plan alone and log why."
+        ),
+    },
+    {
+        "watch_id": "st-engine-stopped",
+        "condition": "the fleet engine has sat stopped past the grace period",
+        "verifier": "spacetraders:engine_stopped",
+        "verifier_args": {"min_stopped_s": 1800.0},
+        "interval_s": 600,
+        "run_prompt": (
+            "TRIPWIRE st-engine-stopped: the fleet engine has been STOPPED for over 30 minutes "
+            "with a token configured — idle credits earn nothing. Check st_report and the recent "
+            "engine log: if there is NO evidence the stop was intentional (an operator stop, a "
+            "goal achieved, a deliberate wind-down), st_autopilot_start and note what took it "
+            "down; if it WAS intentional, acknowledge and leave it stopped."
+        ),
+    },
+    {
+        "watch_id": "st-api-errors",
+        "condition": "one API endpoint keeps failing the same way (error tally over floor)",
+        "verifier": "spacetraders:api_errors",
+        "verifier_args": {"min_count": 10, "window_s": 1800.0},
+        "interval_s": 600,
+        "run_prompt": (
+            "TRIPWIRE st-api-errors: one endpoint racked up repeated non-429 errors inside the "
+            "window. Diagnose from the tally detail + the engine log (st_report). This smells "
+            "like a REQUEST-SHAPE BUG in the plugin, not the API flaking — precedent: 157x 422 "
+            "on ?traits=FUEL_STATION (a waypoint TYPE sent as a trait), silent for weeks. "
+            "Capture the exact failing request (endpoint, params, status), write a lesson "
+            "(memory_ingest) so the shape is never retried blind, and if it IS a plugin defect "
+            "say so explicitly so the operator ships a fix."
         ),
     },
 ]
