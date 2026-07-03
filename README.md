@@ -83,6 +83,25 @@ fleet by role, all guarded against loss:
   the fleet's best hauler never idles on a dead contract slot;
 - **ships with a mining laser MINE** the nearest asteroid and sell the ore — the engine
   classifies each ship by its mounts, so a mining drone digs instead of being mis-cast;
+  the sell stop is **validated both ways**: assignment prefers a market that actually
+  *buys* ore (imports or exchange), and at the dock only goods the market trades are
+  offered — every refused good gets a buyer-existence scan covering **every marketplace
+  page** in the system (cached per window; a possibly-truncated scan — a cut-short page
+  walk *or* a single unreadable market — counts as unproven, never as "no buyer"), one
+  side-trip to an in-system buyer recovers what it can, and
+  **jettison fires only on a scan-proven no-buyer good** (a known buyer or an unproven
+  scan holds the good in the hold instead — "reroute budget spent" never destroys
+  sellable cargo); the stop only
+  *moves* to the side-trip market when it also covers everything the assigned market
+  was buying (a minor tail can't hijack the primary ore's buyer), a listed-but-glutted
+  good rides along for the next run instead of being destroyed, a failure on the
+  side-trip itself (unreachable buyer, one 429 at the dock) ends the window with the
+  haul intact rather than jettisoning it at its own buyer, an unreachable sell market
+  likewise keeps the haul, and three straight sell stops that neither earn nor shrink
+  the hold strike the window out — progress is measured on **the ship's own sale
+  receipts**, never the fleet-shared credits balance, so other ships earning
+  concurrently can't mask a dead market (a market that lists the ore but never absorbs
+  it can't replay rejected sells until the deadline);
 - **every other cargo ship runs the best profitable TRADE route** — the scaling lever,
   each independent + spread-guarded, **re-evaluated as markets saturate**, with built-in
   **saturation damping** (≈ one `tradeVolume`/visit, glutted importers skipped, haulers
