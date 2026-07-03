@@ -697,6 +697,28 @@ async def st_buy_ship(waypoint: str, ship_type: str) -> str:
             f"{t.get('price', '?'):,} cr. Credits now {ag.get('credits', '?'):,}.")
 
 
+_WP_PAGES = 12   # ×20/page ≈ 240 waypoints — plenty for any system
+
+
+async def _all_waypoints(system: str, params: dict) -> list:
+    """Every waypoint matching ``params``, auto-paginated. The API caps a page at 20
+    and big systems hold far more, so a single GET silently truncates the list — fine
+    for a candidate pool, fatal where the ABSENCE of a match is acted on (the sell
+    guard jettisons cargo on an empty buyer scan, so a buyer past page 1 must still
+    be seen). Errors propagate: a half-finished scan must read as failed, never as a
+    shorter complete list."""
+    wps: list = []
+    for page in range(1, _WP_PAGES + 1):
+        batch = await call("GET", f"/systems/{system}/waypoints",
+                           params={**params, "limit": 20, "page": page})
+        if not batch:
+            break
+        wps.extend(batch)
+        if len(batch) < 20:
+            break
+    return wps
+
+
 @tool
 async def st_waypoints(system: str, trait: str = "") -> str:
     """Scan a system's waypoints (auto-paginated), optionally filtered by a trait.
@@ -717,21 +739,12 @@ async def st_waypoints(system: str, trait: str = "") -> str:
               "ASTEROID_FIELD", "ASTEROID", "ENGINEERED_ASTEROID", "ASTEROID_BASE",
               "NEBULA", "DEBRIS_FIELD", "GRAVITY_WELL", "ARTIFICIAL_GRAVITY_WELL",
               "FUEL_STATION"}
-    base = {"limit": 20}
+    base: dict = {}
     if trait:
         f = trait.upper()
         base["type" if f in _TYPES else "traits"] = f
-    wps: list = []
     try:
-        page = 1
-        while page <= 12:  # cap ~240 waypoints — plenty for any system
-            batch = await call("GET", f"/systems/{system}/waypoints", params={**base, "page": page})
-            if not batch:
-                break
-            wps.extend(batch)
-            if len(batch) < 20:
-                break
-            page += 1
+        wps = await _all_waypoints(system, base)
     except SpaceTradersError as e:
         return f"Error: {e}"
     if not wps:
@@ -799,10 +812,17 @@ async def _good_markets(system: str, good: str) -> tuple:
     as a buy source left the fleet's sell-reroute blind to exchange takers (goods
     jettisoned despite a legal in-system buyer) and contradicted the assignment pool's
     imports∪exchange definition of a buying market. Plain helper shared by the tool
-    and the fleet engine."""
+    and the fleet engine. The marketplace list is PAGINATED (the API caps a page at
+    20): the sell guard treats an empty sell side as PROOF of no in-system buyer and
+    destroys cargo on it, so a one-page scan in a >20-marketplace system would
+    'prove' absence while the only importer sat on page 2. A scan the page cap may
+    have cut short raises instead of returning — possibly-incomplete is unproven,
+    and every caller already treats an error that way."""
     want = good.upper()
-    wps = await call("GET", f"/systems/{system}/waypoints",
-                     params={"traits": "MARKETPLACE", "limit": 20})
+    wps = await _all_waypoints(system, {"traits": "MARKETPLACE"})
+    if len(wps) >= _WP_PAGES * 20:
+        raise SpaceTradersError(f"marketplace scan for {want} hit the {_WP_PAGES}-page "
+                                f"cap — absence of a buyer can't be proven")
     buy, sell = [], []
     for w in wps:
         try:

@@ -13,9 +13,12 @@ instead), never jettison on a side-trip failure (a transient at the very market
 that buys the haul must not destroy it — the loop bails, haul kept), bail cleanly
 (bounded API calls) when even jettison fails, strike out after three sell stops
 that neither earn nor shrink the hold (the listed-but-never-absorbed / unreadable-
-market spins), and never sell/recover at all when the sell market was never reached
-— plus the assignment-time picker preferring markets that buy the yield, with
-'buys' meaning imports∪exchange at assignment AND reroute time alike.
+market spins) — where 'earn' is THIS ship's sell receipts, never the fleet-global
+treasury the rest of the fleet moves concurrently — and never sell/recover at all
+when the sell market was never reached; the buyer scan behind the jettison proof
+walks EVERY marketplace page (one page 'proved' no buyer while the importer sat on
+page 2) — plus the assignment-time picker preferring markets that buy the yield,
+with 'buys' meaning imports∪exchange at assignment AND reroute time alike.
 """
 
 from __future__ import annotations
@@ -603,6 +606,94 @@ def test_unreadable_sell_market_strikes_out(mods, monkeypatch):
     assert game.cargo["COPPER_ORE"] == 15
 
 
+class ConcurrentFleetGame(FakeGame):
+    """The live norm: run_fleet sells every ship concurrently against ONE treasury,
+    so any /my/agent read lands mid-window earnings from OTHER ships. A guard that
+    measures progress off the shared balance sees phantom '+credits' here and never
+    strikes out — the shape that defeated the credits-delta version of the guard."""
+
+    async def call(self, method, path, **kw):
+        if path == "/my/agent":
+            self.credits += 100          # another ship's sale since the last read
+        return await super().call(method, path, **kw)
+
+
+def test_sell_all_here_books_only_this_ships_receipts(mods, monkeypatch):
+    """Earnings come from the sell transactions' receipts, never a treasury bracket:
+    with the fleet earning +100 on every balance read, a 5×50 sale must book exactly
+    250 — and the sell path must not consult /my/agent at all."""
+    fleet, client = mods
+    game = ConcurrentFleetGame(
+        {"IRON_ORE": 5},
+        {BAD_MKT: {"imports": [{"symbol": "IRON_ORE"}], "exports": [], "exchange": []}},
+        err=client.SpaceTradersError)
+    game.wp = BAD_MKT
+    monkeypatch.setattr(fleet.C, "call", game.call)
+
+    earned, refused, kept = asyncio.run(fleet._sell_all_here(SHIP))
+
+    assert earned == 250                                     # receipts, not the moving balance
+    assert refused == {} and kept == {}
+    assert [p for _, p in game.calls if p == "/my/agent"] == []
+
+
+def test_strikeout_survives_concurrent_fleet_earnings(mods, monkeypatch):
+    """The listed-but-never-absorbing spin under normal fleet load: other ships keep
+    earning, but this ship's stops neither sell nor shrink the hold — the strike-out
+    must still fire at 3, not replay rejected sells to the deadline on phantom
+    global credits (the CE5C shape the guard exists to close)."""
+    fleet, client = mods
+    mkt = {"tradeGoods": [{"symbol": "COPPER_ORE", "tradeVolume": 5}],
+           "imports": [{"symbol": "COPPER_ORE"}], "exports": [], "exchange": []}
+    game = ConcurrentFleetGame({"COPPER_ORE": 15}, {BAD_MKT: mkt},
+                               err=client.SpaceTradersError, sell_cap=0)
+    _wire(fleet, monkeypatch, game, sellers=[BAD_MKT])
+    counter = itertools.count()
+    monkeypatch.setattr(fleet, "_now", lambda: float(next(counter)))
+
+    res = asyncio.run(fleet._mining_loop(SHIP, 1e9, AST, BAD_MKT))
+
+    assert "no sell progress" in res
+    rejected = [p for m, p in game.calls if m == "POST" and p.endswith("/sell")]
+    assert len(rejected) == 3                                # bounded even with the fleet earning
+    assert "+0 cr" in res                                    # other ships' sales never booked as ours
+    assert game.cargo["COPPER_ORE"] == 15
+
+
+def test_unreadable_market_strikeout_survives_concurrent_fleet_earnings(mods, monkeypatch):
+    """Same fleet-load pressure on the other strike-out-only spin: the market GET
+    fails every visit (traded=None ⇒ full-inventory sell probes, all rejected).
+    Three stalls must end the window regardless of the treasury ticking upward."""
+    fleet, client = mods
+    game = ConcurrentFleetGame({"COPPER_ORE": 15}, {}, err=client.SpaceTradersError)
+    _wire(fleet, monkeypatch, game)
+    counter = itertools.count()
+    monkeypatch.setattr(fleet, "_now", lambda: float(next(counter)))
+
+    res = asyncio.run(fleet._mining_loop(SHIP, 1e9, AST, BAD_MKT))
+
+    assert "no sell progress" in res
+    assert len([p for m, p in game.calls if m == "POST" and p.endswith("/sell")]) == 3
+    assert game.jettisons == []
+    assert game.cargo["COPPER_ORE"] == 15
+
+
+def test_siphon_strikeout_survives_concurrent_fleet_earnings(mods, monkeypatch):
+    fleet, client = mods
+    mkt = {"tradeGoods": [{"symbol": "HYDROCARBON", "tradeVolume": 5}],
+           "imports": [{"symbol": "HYDROCARBON"}], "exports": [], "exchange": []}
+    game = ConcurrentFleetGame({"HYDROCARBON": 15}, {BAD_MKT: mkt},
+                               err=client.SpaceTradersError, sell_cap=0)
+    _wire(fleet, monkeypatch, game, sellers=[BAD_MKT])
+    counter = itertools.count()
+    monkeypatch.setattr(fleet, "_now", lambda: float(next(counter)))
+
+    res = asyncio.run(fleet._siphon_loop(SHIP, 1e9, "X1-FX92-GG", BAD_MKT))
+
+    assert "no sell progress" in res
+    assert game.cargo["HYDROCARBON"] == 15
+
+
 def test_good_markets_sell_side_includes_exchange(mods, monkeypatch):
     """An EXCHANGE listing takes sells too. Imports-only on the sell side left the
     runtime reroute blind to exchange buyers (classic outpost goods like QUARTZ_SAND) —
@@ -627,6 +718,53 @@ def test_good_markets_sell_side_includes_exchange(mods, monkeypatch):
 
     assert set(sell) == {"X1-FX92-EXCH", "X1-FX92-IMP"}      # both take a sell
     assert buy == ["X1-FX92-EXCH"]                           # exchange still a buy source too
+
+
+def test_good_markets_sees_buyers_past_the_first_waypoint_page(mods, monkeypatch):
+    """21 marketplaces, the ONLY importer 21st: a one-page scan (the API caps a page
+    at 20) returned sellers=[] and that empty list was recorded as jettison PROOF —
+    cargo with a legal in-system buyer destroyed. The scan must walk every page
+    before an empty sell side may count as evidence of absence."""
+    fleet, _ = mods
+    wps = [f"X1-FX92-M{i:02d}" for i in range(21)]
+    markets = {w: {"imports": [], "exports": [], "exchange": []} for w in wps}
+    markets[wps[-1]] = {"imports": [{"symbol": "COPPER_ORE"}], "exports": [], "exchange": []}
+
+    async def call(method, path, **kw):
+        if path.endswith("/waypoints"):
+            page = (kw.get("params") or {}).get("page", 1)
+            return [{"symbol": w} for w in wps[(page - 1) * 20:page * 20]]
+        return markets[path.rsplit("/", 2)[-2]]
+
+    monkeypatch.setattr(fleet.T, "call", call)
+
+    buy, sell = asyncio.run(fleet.T._good_markets("X1-FX92", "COPPER_ORE"))
+
+    assert sell == [wps[-1]]                                 # the page-2 importer is seen
+    assert buy == []
+
+
+def test_good_markets_page_cap_reads_as_unproven_not_as_no_buyer(mods, monkeypatch):
+    """A system so big the scan hits the page cap: the list may be incomplete, so an
+    empty sell side is NOT proof of absence — the helper must raise (every caller
+    treats an error as 'unproven, spare the cargo'), never return a clean []."""
+    fleet, client = mods
+    wps = [f"X1-FX92-M{i:03d}" for i in range(240)]          # 12 full pages, maybe more
+    market_gets: list = []
+
+    async def call(method, path, **kw):
+        if path.endswith("/waypoints"):
+            page = (kw.get("params") or {}).get("page", 1)
+            return [{"symbol": w} for w in wps[(page - 1) * 20:page * 20]]
+        market_gets.append(path)
+        return {"imports": [], "exports": [], "exchange": []}
+
+    monkeypatch.setattr(fleet.T, "call", call)
+
+    with pytest.raises(client.SpaceTradersError):
+        asyncio.run(fleet.T._good_markets("X1-FX92", "COPPER_ORE"))
+
+    assert market_gets == []                                 # bailed before burning 240 GETs
 
 
 # ── assignment-time: pick a sell market that BUYS the yield ─────────────────────────

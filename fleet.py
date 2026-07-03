@@ -187,10 +187,13 @@ async def _buy(sym: str, good: str, target: int, *, max_price: float | None = No
             break
 
 
-async def _sell(sym: str, good: str, units: int, *, log=None) -> int:
+async def _sell(sym: str, good: str, units: int, *, log=None) -> tuple:
     """Sell ``units`` of ``good`` at the current docked market, CHUNKED to the market's
     per-transaction volume limit (``tradeVolume``) — a low-limit good (e.g. CLOTHING cap 20)
-    would otherwise error [4604] when dumped all at once and strand the ship. Returns sold."""
+    would otherwise error [4604] when dumped all at once and strand the ship. Returns
+    ``(sold, revenue)`` summed from THIS ship's transaction receipts — never a /my/agent
+    delta: the treasury is fleet-global and run_fleet sells concurrently, so a balance
+    bracket books other ships' sales as this ship's."""
     s = await _ship(sym)
     wp = s["nav"]["waypointSymbol"]
     try:
@@ -199,19 +202,20 @@ async def _sell(sym: str, good: str, units: int, *, log=None) -> int:
     except C.SpaceTradersError:
         vol = 20
     vol = vol or 20
-    sold = 0
+    sold, revenue = 0, 0
     while sold < units:
         try:
             r = await C.call("POST", f"/my/ships/{sym}/sell",
                              json={"symbol": good, "units": min(units - sold, vol)})
             sold += r["transaction"]["units"]
+            revenue += r["transaction"]["totalPrice"]
             if log:
                 log(f"{sym}: sold {r['transaction']['units']}×{good} @ {r['transaction']['pricePerUnit']}")
         except C.SpaceTradersError as e:
             if log:
                 log(f"{sym}: sell stopped at {sold}/{units} {good} — {e}")
             break
-    return sold
+    return sold, revenue
 
 
 async def _dump_except(sym: str, keep: str, *, log=None) -> None:
@@ -372,7 +376,7 @@ async def job_trade(sym: str, good: str, buy_wp: str, sell_wp: str, *,
     if not await travel_to(sym, sell_wp, log=log):   # bought but the sink is too far to auto-DRIFT
         return f"bought {held}×{good} but couldn't reach sell waypoint {sell_wp} (too far) — holding"
     await C.call("POST", f"/my/ships/{sym}/dock")
-    sold = await _sell(sym, good, held, log=log)
+    sold, _ = await _sell(sym, good, held, log=log)
     E.emit("trade_executed", {"ship": sym, "good": good, "buy_at": buy_wp,
                               "sell_at": sell_wp, "units": sold})
     return f"{_TRADE_OK} {sold}×{good} (of {held} hauled)"
@@ -523,7 +527,11 @@ async def _sell_all_here(sym: str, *, log=None) -> tuple:
     can't PROVE a market refuses a good without reading its trade list, and jettison
     needs proof. The trade list is re-read at every stop, never cached — import lists
     evolve with the economy, and a stale allowlist would re-arm the very trap this
-    check removes."""
+    check removes. ``credits_earned`` is summed from THIS ship's sell receipts, never
+    a /my/agent bracket: the loops' zero-progress strike-out rides on it, and the
+    treasury is fleet-global — with run_fleet selling concurrently, another ship's
+    sale landing inside the bracket would read as progress here and reset the
+    strike-out forever (the CE5C spin, back under normal fleet load)."""
     s = await _ship(sym)
     wp = s["nav"]["waypointSymbol"]
     try:
@@ -540,9 +548,8 @@ async def _sell_all_here(sym: str, *, log=None) -> tuple:
                 log(f"{sym}: {wp} doesn't trade {good} — skipping sell ({units} held)")
             continue
         try:
-            before = await _credits()
-            await _sell(sym, good, units, log=log)   # chunked to the market limit
-            earned += await _credits() - before
+            _, revenue = await _sell(sym, good, units, log=log)   # chunked to the market limit
+            earned += revenue
             left = await _held(sym, good)
         except C.SpaceTradersError as e:
             left = units          # can't confirm a sale → count the stack as still held
@@ -771,10 +778,13 @@ async def _mining_loop(sym: str, deadline: float, asteroid: str, market: str, *,
             return (f"{sym} sell recovery failed at {market} — stopping mining "
                     f"({runs} run(s), +{earned:,} cr, haul kept where possible)")
         runs += 1
-        # Progress is measured on the HOLD, not the log: a stop that neither earned
-        # credits nor shrank the hold (sold or jettisoned) is a stall. Gluts are
-        # documented-normal and usually clear, so THREE straight stalls — not one —
-        # end the window, haul kept, instead of replaying rejected sells to deadline.
+        # Progress is measured on THIS ship's facts alone — its sell receipts (`got`)
+        # and its hold: a stop that neither earned nor shrank the hold (sold or
+        # jettisoned) is a stall. The fleet-global treasury must never feed this
+        # check — other ships sell concurrently, and their earnings would reset the
+        # count forever. Gluts are documented-normal and usually clear, so THREE
+        # straight stalls — not one — end the window, haul kept, instead of
+        # replaying rejected sells to deadline.
         if got > 0 or (await _ship(sym))["cargo"]["units"] < units_before:
             stalls = 0
         else:
@@ -831,7 +841,8 @@ async def _siphon_loop(sym: str, deadline: float, giant: str, market: str, *, lo
             return (f"{sym} sell recovery failed at {market} — stopping siphon "
                     f"({runs} run(s), +{earned:,} cr, haul kept where possible)")
         runs += 1
-        # Same strike-out as the mining loop: three sell stops that neither earn nor
+        # Same strike-out as the mining loop, on the same per-ship facts (receipts +
+        # hold, never the shared treasury): three sell stops that neither earn nor
         # shrink the hold end the window, haul kept — never a rejected-sell replay.
         if got > 0 or (await _ship(sym))["cargo"]["units"] < units_before:
             stalls = 0
@@ -1092,6 +1103,9 @@ async def _mining_targets(system: str) -> list:
                  or await _of_type("ASTEROID"))
     if not asteroids:
         return []
+    # One page (~20) is enough for a CANDIDATE pool — a wrong pick here just means a
+    # farther market, and the runtime sell guard recovers it. Only the jettison-proof
+    # scan must see every marketplace page (T._good_markets paginates for that).
     try:
         markets = await C.call("GET", f"/systems/{system}/waypoints",
                                params={"traits": "MARKETPLACE", "limit": 20})
