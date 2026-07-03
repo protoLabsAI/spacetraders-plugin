@@ -793,9 +793,13 @@ async def st_market(waypoint: str) -> str:
 
 
 async def _good_markets(system: str, good: str) -> tuple:
-    """(buy_waypoints, sell_waypoints) for a good — where it's exported/exchanged
-    (buy here) vs imported (sell/deliver here). Plain helper shared by the tool and
-    the fleet engine."""
+    """(buy_waypoints, sell_waypoints) for a good — exported/exchanged means you can
+    BUY it there, imported/exchanged means you can SELL/deliver it there. An EXCHANGE
+    listing trades BOTH ways, so those markets appear on both sides: counting it only
+    as a buy source left the fleet's sell-reroute blind to exchange takers (goods
+    jettisoned despite a legal in-system buyer) and contradicted the assignment pool's
+    imports∪exchange definition of a buying market. Plain helper shared by the tool
+    and the fleet engine."""
     want = good.upper()
     wps = await call("GET", f"/systems/{system}/waypoints",
                      params={"traits": "MARKETPLACE", "limit": 20})
@@ -805,9 +809,10 @@ async def _good_markets(system: str, good: str) -> tuple:
             m = await call("GET", f"/systems/{system}/waypoints/{w['symbol']}/market")
         except SpaceTradersError:
             continue
-        if want in {g["symbol"] for g in m.get("exports", [])} | {g["symbol"] for g in m.get("exchange", [])}:
+        exch = {g["symbol"] for g in m.get("exchange", [])}
+        if want in {g["symbol"] for g in m.get("exports", [])} | exch:
             buy.append(w["symbol"])
-        if want in {g["symbol"] for g in m.get("imports", [])}:
+        if want in {g["symbol"] for g in m.get("imports", [])} | exch:
             sell.append(w["symbol"])
     return buy, sell
 
