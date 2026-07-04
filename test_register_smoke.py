@@ -106,23 +106,194 @@ def _fake_call(responses: dict):
     return call
 
 
-def test_drawdown_verifier_ratchets_and_trips(pkg, reg, tmp_path, monkeypatch):
+def test_drawdown_verifier_measures_liquid_treasury(pkg, reg, tmp_path, monkeypatch):
+    # Drives the REGISTERED verifier (the v2.4.2 glue-bug rule — the pure treasury math
+    # is tested in test_watches, but the wiring that PAGES the whole fleet, reads each
+    # ship's own-system price map and feeds cargo_value into drawdown ships only if THIS
+    # end-to-end case holds). The metric is credits + cargo-at-realizable-sell-value,
+    # hulls excluded.
     import importlib
 
     watches = importlib.import_module(f"{pkg.__name__}.watches")
+    prices = importlib.import_module(f"{pkg.__name__}.prices")
     client = importlib.import_module(f"{pkg.__name__}.client")
     monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "state.json")
     verify = reg.verifiers["spacetraders:drawdown"]
     spec = {"args": {"frac": 0.5}}
 
-    monkeypatch.setattr(client, "call", _fake_call({"GET /my/agent": {"credits": 172_000}}))
-    res = asyncio.run(verify(spec, None))
-    assert res.met is False                       # first reading sets the mark, no trip
-    assert watches.load_state()["high_water"] == 172_000
+    # Seeded per-system price map (host-free sqlite read in prod): FABRICS has an in-system
+    # buyer at 640 (tradeVolume is irrelevant — the metric values the whole position, not one
+    # sale); ASSAULT_RIFLES has none (values at 0 — unsellable). The lambda captures BOTH the
+    # system it's asked for (per-ship pricing) and the max_age (the window assertions below).
+    pm_calls = []
 
-    monkeypatch.setattr(client, "call", _fake_call({"GET /my/agent": {"credits": 36_000}}))
-    res = asyncio.run(verify(spec, None))          # the June shape: 172k → 36k
-    assert res.met is True and "36,000" in res.reason
+    def fake_price_map(system, max_age=3600.0):
+        pm_calls.append((system, max_age))
+        return [{"waypointSymbol": f"{system}-A1",
+                 "tradeGoods": [{"symbol": "FABRICS", "sellPrice": 640}]}]
+
+    monkeypatch.setattr(prices, "price_map", fake_price_map)
+
+    def _ship(inventory, system="X1-AB"):
+        return {"nav": {"systemSymbol": system},
+                "frame": {"symbol": "FRAME_HEAVY_FREIGHTER"},   # 1M hull, uncounted
+                "cargo": {"inventory": inventory}}
+
+    def make_call(credits, ships):
+        # Pages /my/ships the way the live API does (a page caps at 20) so the verifier's
+        # pagination loop is actually exercised — a one-page fake would hide the truncation.
+        async def call(method, path, **kw):
+            if path == "/my/agent":
+                return {"credits": credits}
+            if path == "/my/ships":
+                params = kw.get("params") or {}
+                page, limit = params.get("page", 1), params.get("limit", 20)
+                return ships[(page - 1) * limit:(page - 1) * limit + limit]
+            raise AssertionError(f"unexpected call {method} {path}")
+        return call
+
+    # 1) Peak: 604k credits, empty holds → sets the high-water mark, no trip.
+    monkeypatch.setattr(client, "call", make_call(604_000, [_ship([])]))
+    res = asyncio.run(verify(spec, None))
+    assert res.met is False
+    assert watches.load_state()["high_water"] == 604_000
+
+    # 2) The live false positive: credits swung to 23k because the fleet's working
+    # capital is now in-flight CARGO (haulers bought inventory; the engine was down so
+    # sell legs couldn't run). Raw credits (23k < 302k trip line) would fire — liquid
+    # treasury (23k + 900×640 = 599k, ≈ the stable mark) does NOT.
+    monkeypatch.setattr(client, "call",
+                        make_call(23_000, [_ship([{"symbol": "FABRICS", "units": 900}])]))
+    res = asyncio.run(verify(spec, None))
+    assert res.met is False                          # working-capital cycle is treasury-neutral
+    assert "cargo 576,000" in res.reason and "treasury 599,000" in res.reason
+
+    # 3) A GENUINE crash: credits gone AND the cargo is unsellable (a bought-high/
+    # sold-low or market-collapse left ASSAULT_RIFLES no in-system buyer) → treasury
+    # falls to ~credits, crosses frac 0.5, TRIPS. A hull-counting metric would hide this
+    # (2.6M→2.4M, never crossing) — the false-negative the design exists to prevent.
+    monkeypatch.setattr(client, "call",
+                        make_call(30_000, [_ship([{"symbol": "ASSAULT_RIFLES", "units": 200}])]))
+    res = asyncio.run(verify(spec, None))
+    assert res.met is True and "treasury 30,000" in res.reason
+
+    # 4) …and the same crash with EMPTY holds still trips (the classic 172k→36k shape).
+    monkeypatch.setattr(client, "call", make_call(30_000, [_ship([])]))
+    assert asyncio.run(verify(spec, None)).met is True
+
+    # 5) BLOCKER-2 regression: a 24-ship fleet whose working capital lives on ships 21-24
+    # (each holding 100×FABRICS = 64k, 256k total in-flight). A single limit-20 GET would
+    # DROP those four ships → treasury undercounts by 256k → false trip. Paging the whole
+    # fleet counts them: 30k credits + 24×100×640 = 1.566M ≫ the 604k mark's 302k line.
+    big = [_ship([{"symbol": "FABRICS", "units": 100}]) for _ in range(24)]
+    monkeypatch.setattr(client, "call", make_call(30_000, big))
+    res = asyncio.run(verify(spec, None))
+    assert res.met is False and "cargo 1,536,000" in res.reason   # all 24 counted, no trip
+
+    # The valuation asks for BOTH windows on every poll. DURABLE (≥1 day): an engine outage
+    # (the incident) records no fresh prices, so at a 1h-only window every good would age out
+    # mid-outage → cargo 0 → treasury collapses to raw credits and re-fires the very false
+    # positive case (2) proves it kills. FRESH (≤1h): a re-observed market collapse must be
+    # able to supersede a stale high so a real loss can't hide (see
+    # test_drawdown_verifier_catches_a_reobserved_market_collapse). fresh_depth merges the two
+    # into one buyer book, the fresh sighting winning.
+    ages = [age for _sys, age in pm_calls]
+    assert ages and max(ages) >= 86_400 and min(ages) <= 3_600
+
+
+def test_drawdown_verifier_catches_a_reobserved_market_collapse(pkg, reg, tmp_path, monkeypatch):
+    # Blocker 3 end to end (the false NEGATIVE a loss alarm must never have): a large FABRICS
+    # position bought when the market read 640, then the market COLLAPSES and a ship
+    # re-observes it at 0. A stale 640 still sits at another waypoint in the durable window.
+    # The verifier must value the cargo at the FRESH crash — not the stale high — so the real
+    # ~58% treasury loss trips. Drives the REGISTERED verifier (the v2.4.2 glue-bug rule): the
+    # two-window read + fresh-preferring merge are WIRING, not the pure math tested upstream.
+    import importlib
+
+    watches = importlib.import_module(f"{pkg.__name__}.watches")
+    prices = importlib.import_module(f"{pkg.__name__}.prices")
+    client = importlib.import_module(f"{pkg.__name__}.client")
+    monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "state.json")
+    watches.save_state({"high_water": 604_000})     # peak treasury already banked, trip line 302k
+    verify = reg.verifiers["spacetraders:drawdown"]
+
+    # Window-aware fake: the FRESH window (≤1h) sees only the crashed price at A; the DURABLE
+    # window also still carries the >1h-old high at B. fresh must win → cargo values at 0.
+    def fake_price_map(system, max_age=3600.0):
+        crash = {"waypointSymbol": f"{system}-A1",
+                 "tradeGoods": [{"symbol": "FABRICS", "sellPrice": 0}]}
+        stale_high = {"waypointSymbol": f"{system}-B2",
+                      "tradeGoods": [{"symbol": "FABRICS", "sellPrice": 640}]}
+        return [crash] if max_age <= 3_600 else [crash, stale_high]
+
+    monkeypatch.setattr(prices, "price_map", fake_price_map)
+
+    async def call(method, path, **kw):
+        if path == "/my/agent":
+            return {"credits": 254_000}          # credits left after buying the position
+        if path == "/my/ships":
+            page = (kw.get("params") or {}).get("page", 1)
+            ship = {"nav": {"systemSymbol": "X1-AB"},
+                    "frame": {"symbol": "FRAME_HEAVY_FREIGHTER"},
+                    "cargo": {"inventory": [{"symbol": "FABRICS", "units": 600}]}}
+            return [ship] if page == 1 else []
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    monkeypatch.setattr(client, "call", call)
+    res = asyncio.run(verify({"args": {"frac": 0.5}}, None))
+    # cargo booked at the fresh crash (0) → treasury = 254k credits < the 604k mark's 302k line.
+    # Had the stale 640 won, cargo would read 384k and treasury 638k — no trip, the loss deaf.
+    assert res.met is True and "treasury 254,000" in res.reason and "cargo 0" in res.reason
+
+
+def test_drawdown_verifier_a_fresh_thin_high_cannot_mask_a_crashed_primary(pkg, reg, tmp_path,
+                                                                           monkeypatch):
+    # Blocker 4 end to end (the false NEGATIVE the depth model exists for): a 2000-unit FABRICS
+    # position, the mark ratcheted to 1.28M when the market was deep. The deep PRIMARY Y then
+    # CRASHES to 40 and a ship re-observes it, while a THIN waypoint Z still posts 640 (vol 20).
+    # Full-position-at-best-price books the whole hoard at Z's 640 = 1.28M and stays DEAF; the
+    # depth model clears Z's 20 units then dumps the 1980-unit remainder at the crashed 40 →
+    # 92k, so the real crash of the sale venue trips. Both waypoints are FRESH (the realistic
+    # multi-market case), so a plain fresh-wins merge — which only makes fresh beat DURABLE,
+    # still MAX within a window — would NOT catch it; depth-stepping is what does. Drives the
+    # REGISTERED verifier (the v2.4.2 glue-bug rule): the two-window read + depth liquidation
+    # are WIRING, not the pure math tested upstream.
+    import importlib
+
+    watches = importlib.import_module(f"{pkg.__name__}.watches")
+    prices = importlib.import_module(f"{pkg.__name__}.prices")
+    client = importlib.import_module(f"{pkg.__name__}.client")
+    monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "state.json")
+    watches.save_state({"high_water": 1_280_000})   # trip line 640k
+    verify = reg.verifiers["spacetraders:drawdown"]
+
+    # Both buyers are fresh (≤1h): the crashed primary Y (40, vol 200) and the thin high Z
+    # (640, vol 20). Same rows in the durable window — the DB stores one latest row per
+    # waypoint, so a re-observed crash already lives in both.
+    def fake_price_map(system, max_age=3600.0):
+        return [{"waypointSymbol": f"{system}-Z", "tradeGoods":
+                 [{"symbol": "FABRICS", "sellPrice": 640, "tradeVolume": 20}]},
+                {"waypointSymbol": f"{system}-Y", "tradeGoods":
+                 [{"symbol": "FABRICS", "sellPrice": 40, "tradeVolume": 200}]}]
+
+    monkeypatch.setattr(prices, "price_map", fake_price_map)
+
+    async def call(method, path, **kw):
+        if path == "/my/agent":
+            return {"credits": 200_000}
+        if path == "/my/ships":
+            page = (kw.get("params") or {}).get("page", 1)
+            ship = {"nav": {"systemSymbol": "X1-AB"},
+                    "frame": {"symbol": "FRAME_HEAVY_FREIGHTER"},
+                    "cargo": {"inventory": [{"symbol": "FABRICS", "units": 2000}]}}
+            return [ship] if page == 1 else []
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    monkeypatch.setattr(client, "call", call)
+    res = asyncio.run(verify({"args": {"frac": 0.5}}, None))
+    # 20×640 + 1980×40 = 92,000; treasury 200k + 92k = 292k < the 640k trip line → trips.
+    # A full-position read (2000×640 = 1.28M) would have left treasury at 1.48M — deaf.
+    assert res.met is True and "cargo 92,000" in res.reason and "treasury 292,000" in res.reason
 
 
 def test_reset_verifier_baselines_then_trips_and_rolls_epoch(pkg, reg, tmp_path, monkeypatch):

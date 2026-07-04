@@ -125,26 +125,89 @@ def register(registry) -> None:
         registry.register_goal_verifier("spacetraders:net_worth", _verify_net_worth)
 
         async def _verify_drawdown(spec, ctx):
-            # Met = the treasury CRASHED below frac × the persisted high-water mark
-            # (the June incident's shape: 172k peak → 36k band). The mark ratchets
-            # up inside the verifier — ground truth owns its own history until
-            # protoAgent #1632 gives metrics a real home.
+            # Met = the LIQUID TREASURY (credits + cargo at its depth-bounded realizable
+            # sell value, hulls EXCLUDED) crashed below frac × the persisted high-water
+            # mark (the June incident's shape: 172k peak → 36k band). Cargo is valued so a
+            # deployed trade fleet's credits↔cargo working-capital cycle is treasury-
+            # neutral — raw credits false-fired at 23k vs a 604k mark while ~250k of the
+            # fleet's capital sat in in-flight cargo (sell legs pending). Hulls are
+            # excluded (no SpaceTraders resale ⇒ ~0 recoverable, and a big constant hull
+            # mass would desensitize the ratio and mask a real crash). The mark ratchets
+            # up inside the verifier — ground truth owns its own history until protoAgent
+            # #1632 gives metrics a real home.
             from graph.goals.types import VerifyResult
 
-            from . import watches
+            from . import prices, watches
             from .client import call
             try:
                 credits = (await call("GET", "/my/agent")).get("credits", 0)
+                # PAGE THE WHOLE FLEET — a limit-20 GET truncates ships 21..N, and for a
+                # LOSS alarm that undercount is UNSAFE (asymmetric from net_worth, where a
+                # short read only makes a growth goal harder): a deployed fleet's working
+                # capital lives in IN-FLIGHT CARGO, and the fleet that grows past 20 ships
+                # is exactly the one whose dropped cargo would bias the treasury down and
+                # FALSE-TRIP. The API caps a page at 20; walk pages until a short/empty one.
+                ships: list = []
+                for page in range(1, 26):          # 25×20 = 500 ships, far past any fleet
+                    batch = await call("GET", "/my/ships", params={"limit": 20, "page": page})
+                    if not batch:
+                        break
+                    ships.extend(batch)
+                    if len(batch) < 20:
+                        break
             except Exception as e:  # noqa: BLE001
-                return VerifyResult(False, f"could not read credits: {e}", "")
+                return VerifyResult(False, f"could not read agent/fleet: {e}", "")
+            # Cargo values off the system price map (host-free sqlite read, no API call),
+            # valued PER SHIP AGAINST ITS OWN SYSTEM — a multi-system fleet's cargo must
+            # not be priced against ship[0]'s map (→ 0 for anything elsewhere, a second
+            # undercount vector). Each good's pooled position is LIQUIDATED into the observed
+            # market depth (watches.fresh_depth → cargo_value): best buyers first up to their
+            # tradeVolume, the remainder at the cheapest observed price. The book PREFERS a
+            # FRESH observation over a stale one:
+            #   * the DURABLE window (1 day, matching prices.prune's horizon) keeps
+            #     recently-traded cargo valued through a multi-hour ENGINE OUTAGE — the
+            #     exact incident: capital parked in in-flight cargo while the sell legs
+            #     can't run. At the trade finder's 1h cutoff a down engine records no fresh
+            #     prices, so every good ages out mid-outage → cargo → 0 → the treasury
+            #     collapses to raw credits and re-fires the very false positive this metric
+            #     exists to kill.
+            #   * the FRESH window (1h) supersedes a good's stale buyers where present, so a
+            #     re-observed market COLLAPSE (the fleet's own oversupply, or another agent
+            #     dumping a shared-universe market) drives the valuation instead of a >1h-old
+            #     high at a different waypoint — the false negative a loss alarm must never
+            #     have. Both are host-free sqlite reads (no new API on the hot path).
+            # Depth (not full-position-at-best-price) is what keeps a crashed PRIMARY market
+            # from hiding behind a THIN waypoint that still posts high: the hoard overflows
+            # the thin volume and the remainder drags to the crashed price. RESIDUAL (honest):
+            # a good held across a crash NEVER re-observed inside the 1-day window still books
+            # at its stale high — no data exists to see the crash with. This is NOT
+            # st-engine-stopped's case while the engine is RUNNING (that watch only fires when
+            # the engine is STOPPED); it is a real, bounded blind spot that self-heals the
+            # moment any ship re-visits the market or the stale row ages out of the 24h window.
+            # A first reading (empty map / fresh agent) just sets the mark, never trips.
+            by_system: dict = {}
+            for s in ships:
+                sysid = (s.get("nav") or {}).get("systemSymbol")
+                by_system.setdefault(sysid, []).append(s)
+            cargo = 0
+            for sysid, sys_ships in by_system.items():
+                if not sysid:
+                    continue          # can't price a ship with no system → cargo 0 (safe drop)
+                depth = watches.fresh_depth(
+                    prices.price_map(sysid, max_age=3_600.0),
+                    prices.price_map(sysid, max_age=86_400.0))
+                cargo += watches.cargo_value(sys_ships, depth)
+            worth = int(credits) + cargo
             frac = float((spec.get("args") or {}).get("frac", 0.5))
             st = watches.load_state()
-            tripped, hw = watches.drawdown(credits, st.get("high_water"), frac)
+            tripped, hw = watches.drawdown(worth, st.get("high_water"), frac)
             if hw != st.get("high_water"):
                 st["high_water"] = hw
                 watches.save_state(st)
-            return VerifyResult(tripped, f"credits {credits:,} vs high-water {hw:,} (frac {frac})",
-                                str(credits))
+            return VerifyResult(
+                tripped,
+                f"treasury {worth:,} (credits {credits:,} + cargo {cargo:,}) "
+                f"vs high-water {hw:,} (frac {frac})", str(worth))
 
         registry.register_goal_verifier("spacetraders:drawdown", _verify_drawdown)
 

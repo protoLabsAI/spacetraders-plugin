@@ -1390,18 +1390,26 @@ async def st_supply_construction(ship: str, waypoint: str, good: str, units: int
     # A manual delivery IS capital deployment — the same ground truth the engine's
     # gate rung stamps (fleet.job_gate_supply). st-idle-capital's run_prompt says
     # 'supply the gate'; without the stamp, doing exactly that left the watch
-    # re-tripping with a false 'no construction delivery' detail. The materials never
-    # come back as credits either, so the st-drawdown mark steps down by the
-    # delivery's cost basis — units × the cached price map's purchase price (best
-    # effort: an unknown good skips the step, and the mark self-heals upward from
-    # live credits on the next poll).
+    # re-tripping with a false 'no construction delivery' detail. The materials also
+    # never come back as credits, so the st-drawdown mark steps down by the delivery's
+    # cost basis — units × the good's purchase price from the DURABLE 1-day window (the
+    # drawdown verifier's window), MAX across the good's markets (a gate source gone >1h
+    # stale still supplies the basis; price_map's 1h default would find nothing and
+    # reconcile by 0 → the licensed spend false-trips). Unlike the engine rung — which owns
+    # both the buy and the delivery and so splits the step (P−S at buy, S at delivery) — the
+    # manual tool sees ONLY this delivery and cannot assume the buy was reconciled, so it
+    # reconciles the FULL cost basis here: conservative on purpose (over-stepping a
+    # separately-reconciled buy self-heals up via drawdown()'s next-poll ratchet, whereas
+    # under-stepping would leave a licensed spend to false-trip). Best-effort: an unknown
+    # good skips the step and the mark self-heals up from live treasury on the next poll.
     from . import watches as W
     W.stamp_deployment()
     from . import prices as P
-    unit_price = next((g.get("purchasePrice") for m in P.price_map(system)
-                       for g in m.get("tradeGoods", []) or []
-                       if g.get("symbol") == good.upper() and g.get("purchasePrice")), 0)
-    W.reconcile_deployment(int(units) * int(unit_price or 0))
+    unit_price = max((int(g.get("purchasePrice") or 0)
+                      for m in P.price_map(system, max_age=86_400.0)
+                      for g in m.get("tradeGoods") or []
+                      if g.get("symbol") == good.upper()), default=0)
+    W.reconcile_deployment(int(units) * unit_price)
     from .exploration import construction_gaps
     gaps = construction_gaps(d.get("construction") or {})
     left = "; still missing " + ", ".join(f"{g['missing']:,}×{g['good']}" for g in gaps) if gaps \

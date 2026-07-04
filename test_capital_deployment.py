@@ -686,28 +686,129 @@ def test_gate_shopping_delivers_only_the_stamped_buy_never_the_matching_tail(mod
 
 # ── st-drawdown reconciliation (deployment is not a treasury crash) ─────────────────
 
+# A gate spend lowers the st-drawdown treasury at TWO moments, because gate materials are
+# EXPORT goods the metric values at their (lower) in-system SELL price S, not the
+# purchasePrice P the fleet paid: the BUY drops the realizable treasury by units·(P − S) the
+# instant credits become cargo the metric marks to S (S is often 0 — no in-system market
+# buys the export), and the residual units·S drops only when construction CONSUMES the
+# cargo. So the rung steps the mark in two parts — units·(P − S) at buy, units·S at delivery
+# — each when that portion actually falls. A delivery-only step (the reverted shape) left the
+# buy→deliver window unreconciled and false-tripped on the exact incident it exists for:
+# engine down, capital parked in in-flight cargo the metric already marks to S. Both parts
+# read S from the DURABLE 1-day window (the drawdown verifier's own window); P is the live
+# purchase price, known at buy.
 
-def test_gate_spend_reconciles_the_drawdown_mark(mods, monkeypatch, tmp_path):
-    # The rung is licensed to spend live credits toward gate_buffer, but st-drawdown's
-    # persisted mark only ratchets up — with a 1.2M mark the trip line sat at 600k
-    # while this very window deliberately spends 1.05M → 530k: a guaranteed trip with
-    # the loss-diagnosis playbook, re-firing on every re-arm (materials never come
-    # back as credits). Reconciling at buy time keeps the watch measuring LOSSES.
+
+def _seed_src(sell=None):
+    # The cached/durable price-map row for the gate source: an EXPORT of FAB_MATS at 20k. A
+    # sellPrice is added only when given (that is S — what an in-system buyer would pay back).
+    g = {"symbol": "FAB_MATS", "type": "EXPORT", "purchasePrice": 20_000}
+    if sell is not None:
+        g["sellPrice"] = sell
+    return [{"waypointSymbol": SRC, "tradeGoods": [g]}]
+
+
+def test_gate_buy_steps_only_the_export_spread_at_buy(mods, monkeypatch, tmp_path):
+    # S>0: the source's in-system sell price is 3,000 (the export sells back cheaply). A buy
+    # of 26 @ 20k that never reaches the gate steps the mark by ONLY the spread it lost
+    # becoming cargo — 26·(20,000 − 3,000) = 442,000 — NOT the full spend and NOT zero. The
+    # residual 26·3,000 stays realizable in the hold and steps only at consumption.
     fleet, _, prices, watches = mods
     game = FakeGateGame(credits=1_050_000, price=20_000,
-                        materials=[{"tradeSymbol": "FAB_MATS",
-                                    "required": 1280, "fulfilled": 0}])
-    _wire_gate(fleet, prices, watches, monkeypatch, game, tmp_path,
-               sources={"FAB_MATS": [SRC]}, clock=(0.0, 100.0))
+                        materials=[{"tradeSymbol": "FAB_MATS", "required": 1280, "fulfilled": 0}])
+    _wire_gate(fleet, prices, watches, monkeypatch, game, tmp_path, sources={},
+               clock=(0.0, 100.0), price_map=_seed_src(sell=3_000))
+    watches.save_state({"high_water": 1_200_000})
+
+    async def travel_no_gate(sym, dest, *, max_hops=12, log=None):
+        if dest == GATE:
+            return False                 # the gate leg fails — bought, never consumed
+        game.wp = dest
+        return True
+    monkeypatch.setattr(fleet, "travel_to", travel_no_gate)
+
+    asyncio.run(fleet.job_gate_supply(SHIP, GATE, deadline=50.0))
+
+    assert sum(u for _, u in game.purchases) == 26 and game.supplies == []
+    assert watches.load_state()["high_water"] == 1_200_000 - 26 * (20_000 - 3_000)
+
+
+def test_gate_buy_that_values_at_zero_steps_the_full_spend_at_buy(mods, monkeypatch, tmp_path):
+    # The blocker's motivating shape: a gate export with NO in-system buyer (S=0) values the
+    # bought cargo at 0, so the WHOLE spend drops the realizable treasury the instant the buy
+    # lands — before any delivery. The mark MUST step here; a delivery-only reconcile would
+    # leave this window (engine down, capital parked in cargo the metric marks to 0)
+    # unreconciled and false-trip st-drawdown on the licensed spend.
+    fleet, _, prices, watches = mods
+    game = FakeGateGame(credits=1_050_000, price=20_000,
+                        materials=[{"tradeSymbol": "FAB_MATS", "required": 1280, "fulfilled": 0}])
+    _wire_gate(fleet, prices, watches, monkeypatch, game, tmp_path, sources={},
+               clock=(0.0, 100.0), price_map=_seed_src())      # no sellPrice → S=0
+    watches.save_state({"high_water": 1_200_000})
+
+    async def travel_no_gate(sym, dest, *, max_hops=12, log=None):
+        if dest == GATE:
+            return False
+        game.wp = dest
+        return True
+    monkeypatch.setattr(fleet, "travel_to", travel_no_gate)
+
+    asyncio.run(fleet.job_gate_supply(SHIP, GATE, deadline=50.0))
+
+    assert sum(u for _, u in game.purchases) == 26 and game.supplies == []
+    stepped = watches.load_state()["high_water"]
+    assert stepped == 1_200_000 - 26 * 20_000                 # 680k — full spend at buy
+    # the step is exactly what keeps the buy→deliver window from false-tripping: credits are
+    # now 530k and the cargo values at 0, so treasury == 530k. Against the STEPPED mark that
+    # is safe; against the un-stepped 1.2M mark it would have cried wolf on the licensed spend.
+    assert watches.drawdown(game.credits, stepped, 0.5)[0] is False
+    assert watches.drawdown(game.credits, 1_200_000, 0.5)[0] is True
+
+
+def test_gate_reconcile_totals_the_full_spend_across_buy_and_delivery(mods, monkeypatch,
+                                                                      tmp_path):
+    # S>0, buy AND deliver: the buy steps 26·(20k−3k)=442k and the delivery steps the residual
+    # 26·3k=78k — together 26·20k=520k, the full licensed spend, so the mark lands at 680k and
+    # the rung's own spending never reads as a crash.
+    fleet, _, prices, watches = mods
+    game = FakeGateGame(credits=1_050_000, price=20_000,
+                        materials=[{"tradeSymbol": "FAB_MATS", "required": 1280, "fulfilled": 0}])
+    _wire_gate(fleet, prices, watches, monkeypatch, game, tmp_path, sources={},
+               clock=(0.0, 100.0), price_map=_seed_src(sell=3_000))
     watches.save_state({"high_water": 1_200_000})
 
     asyncio.run(fleet.job_gate_supply(SHIP, GATE, deadline=50.0))
 
+    assert game.supplies == [("FAB_MATS", 26)]
     st = watches.load_state()
-    assert st["high_water"] == 1_200_000 - 520_000       # 26 units @ 20k stepped it down
+    assert st["high_water"] == 1_200_000 - 26 * 20_000        # spread at buy + residual at delivery
     assert watches.drawdown(game.credits, st["high_water"], 0.5)[0] is False
     # the unreconciled mark WOULD have cried wolf on this exact deliberate spend
     assert watches.drawdown(game.credits, 1_200_000, 0.5)[0] is True
+
+
+def test_gate_reconcile_fires_even_when_the_fresh_price_window_is_empty(mods, monkeypatch,
+                                                                        tmp_path):
+    # A gate SOURCE is visited only for gate runs, so its price row is routinely >1h old. The
+    # buy step reads the LIVE purchase price for P (known at buy) and the DURABLE window for S,
+    # so a stale/empty ≤1h window can't under-reconcile it — the old delivery-only lookup read
+    # price_map's 1h DEFAULT, found nothing, reconciled by 0, and the licensed spend
+    # false-tripped. Here the ≤1h map is EMPTY; the source comes from the live sweep so buying
+    # still works, and the mark still steps by the full 520k.
+    fleet, _, prices, watches = mods
+    game = FakeGateGame(credits=1_050_000, price=20_000,
+                        materials=[{"tradeSymbol": "FAB_MATS", "required": 1280, "fulfilled": 0}])
+    _wire_gate(fleet, prices, watches, monkeypatch, game, tmp_path,
+               sources={"FAB_MATS": [SRC]}, clock=(0.0, 100.0))
+    seeded = _seed_src()      # durable has purchasePrice only (no sellPrice → S=0)
+    monkeypatch.setattr(prices, "price_map",
+                        lambda system, max_age=3600.0: [] if max_age <= 3600 else list(seeded))
+    watches.save_state({"high_water": 1_200_000})
+
+    asyncio.run(fleet.job_gate_supply(SHIP, GATE, deadline=50.0))
+
+    assert game.supplies == [("FAB_MATS", 26)]
+    assert watches.load_state()["high_water"] == 1_200_000 - 26 * 20_000
 
 
 def test_ship_buy_reconciles_the_drawdown_mark(mods, monkeypatch, tmp_path):
@@ -1356,3 +1457,35 @@ def test_st_supply_construction_with_no_known_price_still_stamps(mods, monkeypat
     st = watches.load_state()
     assert st["last_deployment"] > 0
     assert st["high_water"] == 2_400_000               # untouched — no price, no step
+
+
+def test_st_supply_construction_reconcile_reads_the_durable_window(mods, monkeypatch,
+                                                                   tmp_path):
+    # Blocker 2, manual path (identical lookup to the engine rung): a gate source gone >1h
+    # stale must still supply the reconcile basis. The old lookup read price_map's 1h DEFAULT,
+    # so a stale source reconciled by 0 and the licensed spend false-tripped st-drawdown; the
+    # durable 1-day window fixes it. Map is EMPTY at ≤1h, source only in the durable window.
+    fleet, _, prices, watches = mods
+    tools = importlib.import_module(fleet.__name__.rsplit(".", 1)[0] + ".tools")
+    monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "wstate.json")
+    seeded = [{"waypointSymbol": SRC,
+               "tradeGoods": [{"symbol": "FAB_MATS", "type": "EXPORT",
+                               "purchasePrice": 20_000}]}]
+    monkeypatch.setattr(prices, "price_map",
+                        lambda system, max_age=3600.0: [] if max_age <= 3600 else list(seeded))
+    watches.save_state({"high_water": 2_400_000})
+
+    async def call(method, path, **kw):
+        if path.endswith("/dock"):
+            return {}
+        if path.endswith("/construction/supply"):
+            return {"construction": {"materials": [
+                {"tradeSymbol": "FAB_MATS", "required": 1280, "fulfilled": 626}]}}
+        raise AssertionError(f"unexpected call {method} {path}")
+    monkeypatch.setattr(tools, "call", call)
+
+    asyncio.run(tools.st_supply_construction.ainvoke(
+        {"ship": SHIP, "waypoint": GATE, "good": "FAB_MATS", "units": 26}))
+
+    # durable window supplied the 20k basis — a 1h-only lookup would have left the mark at 2.4M
+    assert watches.load_state()["high_water"] == 2_400_000 - 26 * 20_000
