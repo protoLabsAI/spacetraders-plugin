@@ -121,9 +121,16 @@ def test_drawdown_verifier_measures_liquid_treasury(pkg, reg, tmp_path, monkeypa
     spec = {"args": {"frac": 0.5}}
 
     # Seeded system price map (host-free sqlite read in prod): FABRICS has an in-system
-    # buyer at 640; ASSAULT_RIFLES has none (values at 0 — unsellable).
-    monkeypatch.setattr(prices, "price_map", lambda system: [
-        {"waypointSymbol": "X1-AB-A1", "tradeGoods": [{"symbol": "FABRICS", "sellPrice": 640}]}])
+    # buyer at 640; ASSAULT_RIFLES has none (values at 0 — unsellable). The lambda also
+    # captures the max_age the verifier asks for — see the durable-window assertion below.
+    pm_calls = []
+
+    def fake_price_map(system, max_age=3600.0):
+        pm_calls.append(max_age)
+        return [{"waypointSymbol": "X1-AB-A1",
+                 "tradeGoods": [{"symbol": "FABRICS", "sellPrice": 640}]}]
+
+    monkeypatch.setattr(prices, "price_map", fake_price_map)
 
     def fleet(credits, inventory):
         return {"GET /my/agent": {"credits": credits},
@@ -158,6 +165,13 @@ def test_drawdown_verifier_measures_liquid_treasury(pkg, reg, tmp_path, monkeypa
     # 4) …and the same crash with EMPTY holds still trips (the classic 172k→36k shape).
     monkeypatch.setattr(client, "call", _fake_call(fleet(30_000, [])))
     assert asyncio.run(verify(spec, None)).met is True
+
+    # The cargo valuation uses a DURABLE window (≥1 day), not the trade finder's 1h
+    # freshness cutoff. Regression guard: an engine outage (the incident) records no fresh
+    # prices, so at the 1h default every good would age out mid-outage → cargo 0 →
+    # treasury collapses to raw credits and re-fires the very false positive case (2)
+    # proves it kills. The verifier must ask for the long window on every poll.
+    assert pm_calls and min(pm_calls) >= 86_400
 
 
 def test_reset_verifier_baselines_then_trips_and_rolls_epoch(pkg, reg, tmp_path, monkeypatch):

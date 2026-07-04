@@ -144,13 +144,21 @@ def register(registry) -> None:
                 ships = await call("GET", "/my/ships", params={"limit": 20})
             except Exception as e:  # noqa: BLE001
                 return VerifyResult(False, f"could not read agent/fleet: {e}", "")
-            # Cargo values off the system price map (host-free sqlite read, no API call):
-            # a good with no live buyer values at 0, so stranded cargo reads as a drop.
-            # A cold/thin map degrades cleanly — unmapped goods → 0, and since the mark
-            # ratchets from live treasury a uniformly-cold map lifts the mark and the
-            # line together (and a first reading only sets the mark, never trips).
-            system = ships[0].get("nav", {}).get("systemSymbol") if ships else None
-            sell = watches.sell_index(prices.price_map(system)) if system else {}
+            # Cargo values off the system price map (host-free sqlite read, no API call).
+            # Valuation uses a DURABLE window (1 day, matching prices.prune's horizon), NOT
+            # the trade finder's 1-hour freshness cutoff — because the treasury alarm must
+            # stay calm through a multi-hour ENGINE OUTAGE, which is the exact incident:
+            # capital parked in in-flight cargo while the sell legs can't run. At the 1h
+            # default a down engine records no fresh prices, so every good ages out
+            # mid-outage → cargo → 0 → the treasury collapses to raw credits and re-fires
+            # the very false positive this metric exists to kill. A good with no buyer even
+            # in that day-long memory still values at 0 (a genuinely stranded/collapsed
+            # position reads as a drop); only a >1-day-cold DB degrades to credits-only, by
+            # which point st-engine-stopped has been screaming for ~23h. A first reading
+            # (empty map / fresh agent) just sets the mark, never trips. The system is read
+            # defensively (nav may be absent/None) to keep the verifier host-free-safe.
+            system = (ships[0].get("nav") or {}).get("systemSymbol") if ships else None
+            sell = watches.sell_index(prices.price_map(system, max_age=86_400.0)) if system else {}
             cargo = watches.cargo_value(ships, sell)
             worth = watches.treasury_worth(credits, ships, sell)
             frac = float((spec.get("args") or {}).get("frac", 0.5))
