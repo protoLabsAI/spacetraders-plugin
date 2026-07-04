@@ -1651,11 +1651,15 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
     the engine's burstiest call pattern, so a per-round rescan would tax the whole
     fleet's rate budget. A missing good with no workable source is logged ONCE per
     window (price-fail path included) and skipped — never a wedge; when no gap good has
-    a source the job ends cleanly. Every DELIVERY steps the st-drawdown high-water mark
-    down by the consumed materials' cost basis (``watches.reconcile_deployment``, read from
-    the DURABLE 1-day price window — the drawdown verifier's window — so a gate source gone
-    >1h stale can't reconcile by 0 and let the licensed spend false-trip) so a gate spend,
-    whose materials construction consumes for no credits back, never reads as a crash.
+    a source the job ends cleanly. A gate spend steps the st-drawdown high-water mark down
+    in TWO parts (``watches.reconcile_deployment``), because a gate EXPORT lowers the
+    realizable treasury at two moments: units·(P − S) at BUY (the spread the metric marks off
+    the instant credits become cargo it values at the in-system sell price S), and units·S at
+    DELIVERY (construction consumes the cargo for no credits back). Both read S from the
+    DURABLE 1-day price window — the drawdown verifier's own window — so a gate source gone
+    >1h stale still supplies the basis and the licensed spend never reads as a crash; a
+    buy→deliver window left half-unreconciled would have false-tripped on the exact incident
+    (engine down, capital parked in in-flight cargo).
 
     PROVENANCE GUARD: only units the shopping leg STAMPED at buy time
     (``_stamp_gate_cargo``) are ever delivered — an unstamped gap-good tail is trade
@@ -1836,15 +1840,23 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
                 # Stamp provenance the moment the buy lands (a cut window / failed gate leg
                 # is exactly when it matters): only these units may ever be delivered — a
                 # pre-existing same-symbol tail is trade capital and stays aboard for its
-                # route. The st-drawdown mark is NOT reconciled here: under the v2.8.0
-                # credits+cargo metric a material buy is treasury-NEUTRAL (credits → cargo
-                # the metric now values at full sell price), so stepping the mark down at buy
-                # is ERASED by drawdown()'s upward-only ratchet on the next poll (treasury
-                # sits ≈ the peak, so the mark re-pins to it) — and the real step never lands
-                # → the whole gate campaign's spend accumulates unreconciled and false-trips.
-                # The mark steps down at CONSUMPTION (delivery below), the one moment the
-                # treasury actually drops.
+                # route.
                 _stamp_gate_cargo(sym, good, bought)
+                # Reconcile the BUY half of the st-drawdown mark NOW. Gate materials are
+                # EXPORT goods: paid at purchasePrice `price` (P), but the treasury metric
+                # values the resulting cargo at the (lower) in-system SELL price S — often 0
+                # when no in-system market buys the export. So the buy DROPS the realizable
+                # treasury by bought·(P − S) the instant it lands (credits → cargo marked to
+                # S), NOT at delivery. This is the blocker fix: a delivery-only step left the
+                # buy→deliver window (engine down, capital parked in cargo the metric already
+                # marks to S) unreconciled and false-tripped the alarm on the exact incident
+                # this metric exists for. The residual bought·S drops at CONSUMPTION (delivery
+                # below). S is read from the DURABLE window — the same book the verifier values
+                # this cargo against — so the mark tracks the metric exactly; unknown → S=0 →
+                # the full spend is the buy-time drop.
+                from . import watches as _W_buy
+                sell = _W_buy.best_sell_price(_P.price_map(system, max_age=86_400.0), good)
+                _W_buy.reconcile_deployment(bought * max(0, int(price) - int(sell)))
             held = min(total, int(_stamped_gate_cargo(sym).get(good) or 0), missing)
             if held <= 0:
                 return (f"gate supply stopped — couldn't buy {good} at {src} "
@@ -1864,25 +1876,21 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
         #                                        of the same good must not inherit it
         from . import watches as _W
         _W.stamp_deployment()   # st-idle-capital's other deploy path
-        # Reconcile the st-drawdown mark HERE, at consumption — the one moment the treasury
-        # actually drops (materials leave the holds, construction returns no credits, so the
-        # credits+cargo metric falls by their value). Reconciling at BUY instead would be
-        # erased by drawdown()'s ratchet (a material buy is treasury-neutral), so the licensed
-        # gate spend would accumulate unreconciled and false-trip. Step the mark down by the
-        # delivered cost basis — units × the good's purchase price read from the DURABLE 1-day
-        # window (the drawdown verifier's window). This is the blocker-2 fix: the old lookup
-        # used price_map's 1h DEFAULT, and a gate source — visited only for gate runs — is
-        # routinely >1h stale at delivery, so it reconciled by 0 (mark never steps → the
-        # licensed spend false-trips). MAX across the good's markets is deterministic (not
-        # first-dict-iteration arbitrary) and, since a gate export good is effectively
-        # single-sourced, ≈ the exact price paid; an unknown good skips the step and the mark
-        # self-heals up from live treasury next poll. Covers the carry leg too: a prior
-        # window's stamped buy was NOT reconciled at buy, so its delivery reconciles once, here.
-        unit_price = max((int(g.get("purchasePrice") or 0)
-                          for m in _P.price_map(system, max_age=86_400.0)
-                          for g in m.get("tradeGoods") or []
-                          if g.get("symbol") == good), default=0)
-        _W.reconcile_deployment(int(held) * unit_price)
+        # Reconcile the DELIVERY half of the st-drawdown mark HERE, at consumption. The buy
+        # already stepped the mark by units·(P − S) — the spread the export lost the instant
+        # it became cargo the metric marks to its in-system SELL price S. Consumption drops
+        # the REMAINING units·S: the delivered materials leave the holds and construction
+        # returns no credits, so the credits+cargo metric falls by exactly the sell value the
+        # cargo was carrying. Buy step + delivery step = units·P total (the full licensed
+        # spend), each landing when that portion of the treasury actually falls. S is read
+        # from the DURABLE window — the drawdown verifier's window, and the SAME S the buy
+        # step used — so a gate source gone >1h stale still supplies the basis (a 1h lookup
+        # would find nothing and reconcile by 0). When no in-system market buys the export
+        # (S=0) the whole drop already landed at buy and this step is a no-op. Covers the
+        # carry leg cleanly: a prior window's buy stepped its (P − S), so this window's
+        # delivery reconciles only its residual S, exactly once, here.
+        sell = _W.best_sell_price(_P.price_map(system, max_age=86_400.0), good)
+        _W.reconcile_deployment(int(held) * int(sell))
         E.emit("construction_supplied",
                {"ship": sym, "good": good, "units": held, "site": gate_wp})
         DLOG.record("gate-supply", f"{sym}: delivered {held}×{good} to {gate_wp}")

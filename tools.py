@@ -1393,11 +1393,15 @@ async def st_supply_construction(ship: str, waypoint: str, good: str, units: int
     # re-tripping with a false 'no construction delivery' detail. The materials also
     # never come back as credits, so the st-drawdown mark steps down by the delivery's
     # cost basis — units × the good's purchase price from the DURABLE 1-day window (the
-    # drawdown verifier's window), MAX across the good's markets. This is the blocker-2
-    # fix: the old lookup read price_map's 1h DEFAULT and picked the first dict-iteration
-    # waypoint, so a gate source gone >1h stale reconciled by 0 (mark never steps → the
-    # licensed spend false-trips). Best-effort: an unknown good skips the step and the
-    # mark self-heals up from live treasury on the next poll.
+    # drawdown verifier's window), MAX across the good's markets (a gate source gone >1h
+    # stale still supplies the basis; price_map's 1h default would find nothing and
+    # reconcile by 0 → the licensed spend false-trips). Unlike the engine rung — which owns
+    # both the buy and the delivery and so splits the step (P−S at buy, S at delivery) — the
+    # manual tool sees ONLY this delivery and cannot assume the buy was reconciled, so it
+    # reconciles the FULL cost basis here: conservative on purpose (over-stepping a
+    # separately-reconciled buy self-heals up via drawdown()'s next-poll ratchet, whereas
+    # under-stepping would leave a licensed spend to false-trip). Best-effort: an unknown
+    # good skips the step and the mark self-heals up from live treasury on the next poll.
     from . import watches as W
     W.stamp_deployment()
     from . import prices as P

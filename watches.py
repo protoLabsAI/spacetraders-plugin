@@ -186,88 +186,135 @@ def net_worth(credits: int, ships: list[dict]) -> int:
 # SpaceTraders resale market (recoverable ≈ 0) and a large near-constant hull mass would
 # desensitize a ratio alarm — the canonical 172k→36k crash would read as a few-percent
 # net_worth dip and never cross frac. So hulls are excluded and cargo is valued at what a
-# buyer in the system would ACTUALLY pay: the best observed sell price per good.
+# LIQUIDATION would actually realize: filled into the observed market DEPTH, best-buyer
+# first. Two commits fought over this and each broke the other's case — the depth model
+# here is the synthesis that satisfies BOTH:
+#   * Full-position-at-best-price alone (no depth) goes DEAF to a crashed primary market
+#     that a second thin waypoint still posts high: the whole hoard books at the thin
+#     top-of-book price and the loss hides (the false NEGATIVE a loss alarm must never
+#     have — a crashed sale venue).
+#   * Raw-tradeVolume depth with overflow→0 alone RE-FIRES the deployed-fleet false
+#     positive it exists to kill: a healthy hold larger than one importer's per-transaction
+#     volume books all but a sliver at 0, even though the fleet clears it over many windows.
+# The reconciliation (``cargo_value``): clear the best buyers up to each one's tradeVolume,
+# then value the REMAINDER at the CHEAPEST observed buyer's price — not at 0. A single
+# healthy buyer (or one with unknown volume) absorbs the whole position at its price (no
+# false positive), while a crashed deep market drags the remainder down to its low
+# re-observed price (the crash surfaces, the alarm trips). A good NO market buys anywhere
+# still values at 0 (truly unsellable inventory is not treasury).
 
-def sell_index(price_map: list[dict]) -> dict[str, int]:
-    """Per good, the BEST (max) observed sellPrice across a system's markets — what a unit
-    would realize sold to the richest in-system buyer. Input: ``prices.price_map`` rows
-    ``[{waypointSymbol, tradeGoods:[{symbol, sellPrice, ...}]}, ...]``.
+def market_depth(price_map: list[dict]) -> dict[str, list[tuple[int, int | None]]]:
+    """Per good, the observed buyers in a system as ``[(sellPrice, tradeVolume), ...]``
+    sorted BEST-price first — the book ``cargo_value`` liquidates a position into. Input:
+    ``prices.price_map`` rows ``[{waypointSymbol, tradeGoods:[{symbol, sellPrice,
+    tradeVolume, ...}]}, ...]``.
 
-    A good NO market buys is simply ABSENT (it values at 0 in ``cargo_value`` — unsellable
-    inventory is not treasury), never a phantom key. We deliberately do NOT bound the
-    valuation by the market's per-transaction ``tradeVolume``: that field caps a SINGLE
-    sale, not the total realizable position — a fleet sells the same good to the same
-    importer over many transactions and windows, so treating one ``tradeVolume`` as a hard
-    cap on TOTAL units grossly UNDERVALUES a normal in-flight position and re-fires the very
-    deployed-fleet false positive this metric exists to kill (a multi-hauler same-route
-    hold, or a large gate-material load, would read as one ``tradeVolume`` × price and
-    trip). A genuinely illiquid/collapsed market instead surfaces as a LOW re-observed
-    sellPrice (SpaceTraders prices fall as supply rises) — which is why a fresh sighting
-    must WIN over a stale high (``fresh_sell_index``)."""
-    idx: dict[str, int] = {}
+    A good with NO buyer anywhere is simply ABSENT (values at 0 in ``cargo_value`` —
+    unsellable inventory is not treasury), never a phantom key. A ``tradeVolume`` the
+    market didn't report is carried as ``None`` (= we can't prove a per-transaction cap, so
+    we don't invent one — that buyer absorbs whatever reaches it). We keep MULTIPLE rows per
+    good (one per waypoint), never collapsing to the max: the whole point is that a large
+    position can't all clear at one thin market's top-of-book price."""
+    by_good: dict[str, list[tuple[int, int | None]]] = {}
     for row in price_map or []:
         for g in row.get("tradeGoods") or []:
             sym, sp = g.get("symbol"), g.get("sellPrice")
             if not sym or sp is None:
                 continue
-            sp = int(sp)
-            if sp > idx.get(sym, -1):
-                idx[sym] = sp
-    return idx
+            vol = g.get("tradeVolume")
+            by_good.setdefault(sym, []).append((int(sp), int(vol) if vol is not None else None))
+    for rows in by_good.values():
+        rows.sort(key=lambda r: r[0], reverse=True)
+    return by_good
 
 
-def fresh_sell_index(fresh_map: list[dict], durable_map: list[dict]) -> dict[str, int]:
-    """The sell index st-drawdown values cargo with: the best sell price per good,
-    PREFERRING a FRESH observation over a stale one. A good seen in the caller's short
-    (fresh) window is valued at its best FRESH price; a good with NO fresh sighting falls
-    back to its best price in the DURABLE (wide) window. This resolves the window tension
-    at the heart of the metric — the two failure modes pull in opposite directions:
+def fresh_depth(fresh_map: list[dict], durable_map: list[dict]) -> dict[str, list[tuple[int, int | None]]]:
+    """The buyer book st-drawdown values cargo against: ``market_depth`` PREFERRING a FRESH
+    observation over a stale one. A good with ANY fresh sighting uses ONLY its fresh buyers
+    (a re-observed market supersedes stale rows — believe what a ship just saw); a good with
+    no fresh sighting falls back to its DURABLE buyers. This resolves the window tension at
+    the heart of the metric — the two failure modes pull in opposite directions:
 
     * The DURABLE fallback keeps recently-traded cargo valued through a multi-hour ENGINE
       OUTAGE (no fresh prices get recorded while the engine is down). Without it every good
       ages out mid-outage, cargo → 0, and the treasury collapses to raw credits — re-firing
       the deployed-fleet false positive the metric exists to kill.
-    * FRESH-WINS keeps a real market COLLAPSE from hiding behind a stale high. If a ship
-      re-observes a good's price crashing (the fleet's own oversupply, or another agent
-      dumping a SHARED-universe market), that fresh low must beat a >1h-old high recorded at
-      a DIFFERENT waypoint — otherwise ``sell_index``'s best-across-system picks the stale
-      high and the loss goes DEAF (a false negative, which a loss alarm must never have).
-      Preferring the fresh sighting values LOWER, so the alarm leans to TRIP and self-heals
-      on the next re-observation — the right bias when a missed crash is worse than a
-      needless wake.
+    * FRESH-WINS keeps a real market COLLAPSE from hiding behind a stale high at a DIFFERENT
+      waypoint. When a ship re-observes a good crashing (the fleet's own oversupply, or
+      another agent dumping a SHARED-universe market), its fresh buyers replace the good's
+      stale ones so the crash drives the valuation, not a >1h-old high elsewhere — otherwise
+      the loss goes DEAF (a false negative a loss alarm must never have). Preferring the
+      fresh sighting values LOWER, so the alarm leans to TRIP and self-heals on the next
+      re-observation — the right bias when a missed crash is worse than a needless wake.
 
-    RESIDUAL (documented, not a bug): a collapse NEVER re-observed — a total outage with no
-    market visits at all — is unvaluable (no data exists to see it with); that window is
-    st-engine-stopped's job (screaming for hours by the time the stale row ages out)."""
-    idx = sell_index(durable_map)
-    idx.update(sell_index(fresh_map))   # a fresh sighting overrides the durable fallback
-    return idx
+    RESIDUAL (honest, NOT covered by st-engine-stopped while the engine RUNS): a good held
+    across a market crash that is NEVER re-observed inside the 1-day durable window still
+    books at its stale high — no data exists to see the crash with. ``market_depth`` narrows
+    this to only a still-DEEP stale waypoint (a large position overflows even a stale high's
+    volume and the remainder drags to the next buyer), and it self-heals the moment any ship
+    re-visits the market or the stale row ages out of the 24h window; but a single deep
+    market gone quietly stale IS a genuine blind spot while the engine keeps trading. It is
+    NOT st-engine-stopped's case (that watch only fires when the engine is STOPPED)."""
+    depth = market_depth(durable_map)
+    depth.update(market_depth(fresh_map))   # a good re-observed fresh uses ONLY its fresh buyers
+    return depth
 
 
-def cargo_value(ships: list[dict], index: dict[str, int]) -> int:
-    """Realizable value of the fleet's holds: each held unit valued at its good's best
-    in-system sell price (the ``sell_index`` / ``fresh_sell_index`` map). A good with no
-    in-system buyer (absent from the index) values at 0 — unsellable inventory is not
-    treasury, so a genuine bought-high/sold-low or a market collapse reads as a treasury
-    DROP that can TRIP the alarm rather than hiding behind a phantom valuation. Units of a
-    good are pooled across ALL ships (a fleet-wide position is one position)."""
-    total = 0
+def cargo_value(ships: list[dict], depth: dict[str, list[tuple[int, int | None]]]) -> int:
+    """Realizable value of the fleet's holds, LIQUIDATED into the observed market ``depth``.
+
+    Per good, pool the units held across ALL ships (a fleet-wide position is one position),
+    then fill the buyers best-price first: each buyer takes up to its ``tradeVolume`` at its
+    ``sellPrice``, and the CHEAPEST (last) buyer — or any buyer whose volume is unknown —
+    absorbs ALL the remainder at its price. Valuing the overflow at the cheapest OBSERVED
+    price (not at 0) is what threads the needle between the two failure modes: a healthy
+    single-buyer position is valued IN FULL (no deployed-fleet false positive), while a
+    crashed deep market drags the remainder down to its low re-observed price so the loss
+    surfaces (no masked crash). A good with NO buyer anywhere values at 0 — unsellable
+    inventory is not treasury, so a stranded/collapsed position reads as a treasury DROP."""
+    held: dict[str, int] = {}
     for s in ships or []:
         for item in (s.get("cargo") or {}).get("inventory") or []:
             sym = item.get("symbol")
             if sym:
-                total += int(item.get("units") or 0) * int(index.get(sym, 0))
+                held[sym] = held.get(sym, 0) + int(item.get("units") or 0)
+    total = 0
+    for sym, units in held.items():
+        buyers = depth.get(sym) or ()
+        for i, (price, vol) in enumerate(buyers):     # already best-price first
+            if units <= 0:
+                break
+            last = i == len(buyers) - 1
+            take = units if (vol is None or last) else min(units, vol)
+            total += take * price
+            units -= take
+        # units left over only when the good had NO buyer at all → 0 (unsellable, not treasury)
     return total
 
 
-def treasury_worth(credits: int, ships: list[dict], index: dict[str, int]) -> int:
-    """The LIQUID treasury st-drawdown measures: credits + cargo at its realizable in-system
-    sell value, HULLS DELIBERATELY NOT COUNTED (see the section note). Valuing cargo near
-    what a sale would realize makes the credits↔cargo working-capital cycle treasury-neutral
-    — killing the deployed-fleet false positive — without blinding the alarm to a real
-    bought-high/sold-low, an illiquid/collapsed market, or a fuel/refit drain (those drop
-    the realizable treasury with no offsetting cargo value)."""
-    return int(credits) + cargo_value(ships, index)
+def best_sell_price(price_map: list[dict], good: str) -> int:
+    """Best (max) in-system sellPrice for one good, 0 if no market buys it — the per-unit
+    realizable value the treasury metric assigns a unit of ``good``. Used by the gate
+    reconcile split: a gate EXPORT bought at purchasePrice P values as held cargo at this
+    (lower) sell price S, so the buy drops the realizable treasury by units·(P − S) at buy
+    and the remaining units·S only when construction consumes it."""
+    best = 0
+    for row in price_map or []:
+        for g in row.get("tradeGoods") or []:
+            if g.get("symbol") == good and g.get("sellPrice") is not None:
+                best = max(best, int(g["sellPrice"]))
+    return best
+
+
+def treasury_worth(credits: int, ships: list[dict],
+                   depth: dict[str, list[tuple[int, int | None]]]) -> int:
+    """The LIQUID treasury st-drawdown measures: credits + cargo at its depth-liquidated
+    realizable sell value, HULLS DELIBERATELY NOT COUNTED (see the section note). Valuing
+    cargo near what a sale would realize makes the credits↔cargo working-capital cycle
+    treasury-neutral — killing the deployed-fleet false positive — without blinding the
+    alarm to a real bought-high/sold-low, an illiquid/collapsed market, or a fuel/refit
+    drain (those drop the realizable treasury with no offsetting cargo value)."""
+    return int(credits) + cargo_value(ships, depth)
 
 
 def worth_bucket(worth: int, step: int = 2_000) -> str:
@@ -346,18 +393,25 @@ def reconcile_deployment(spent: int) -> None:
     purpose.
 
     STILL REQUIRED under the credits+cargo treasury metric (v2.8.0): ``treasury_worth``
-    values cargo at realizable sell price, so the ordinary buy→sell TRADE cycle is
-    treasury-neutral and needs no reconciling — but a HULL purchase moves credits into a
-    hull the metric deliberately EXCLUDES (no SpaceTraders resale), and gate materials
-    are CONSUMED by construction and leave the treasury entirely. Both are licensed
-    deploys, not losses, yet both lower the treasury — so the mark must step down with
-    them or the gate rung trips the alarm deterministically: the rung is licensed to
-    spend down to gate_buffer (1M) while a live ~2.4M mark puts the trip line at 1.2M,
-    and since deployed capital never returns as credits and the mark only ratchets up,
-    the alarm would re-fire on every window_closed re-arm, forever. The mark still
-    ratchets UP from live treasury on the next poll (``drawdown``), so an over-correction
-    self-heals; no mark yet means nothing to reconcile (a fresh agent's first buys can't
-    be 'down' from anything)."""
+    values cargo at realizable sell price, so the ordinary buy→sell TRADE cycle (bought
+    low, cargo worth ≥ what left) is treasury-neutral and needs no reconciling — but a HULL
+    purchase moves credits into a hull the metric deliberately EXCLUDES (no SpaceTraders
+    resale), and gate materials are EXPORT goods the metric values at their (lower) in-system
+    SELL price S while the fleet paid purchasePrice P: the buy alone drops the realizable
+    treasury by units·(P − S) IMMEDIATELY (credits → cargo the metric marks down to S; S is
+    often 0 when no in-system market buys the export), and the remaining units·S drops only
+    when construction CONSUMES the cargo for no credits back. So the gate caller steps this
+    mark down in TWO parts — units·(P − S) at buy, units·S at delivery — each at the moment
+    that portion of the treasury actually falls; a delivery-only step would leave the buy→
+    deliver window (engine down, capital parked in cargo the metric already marks to S)
+    unreconciled and false-trip on the exact motivating incident. Both hull and gate are
+    licensed deploys, not losses, yet both lower the treasury — so the mark must step down
+    with them or the gate rung trips the alarm deterministically: the rung is licensed to
+    spend down to gate_buffer (1M) while a live ~2.4M mark puts the trip line at 1.2M, and
+    since deployed capital never returns as credits and the mark only ratchets up, the alarm
+    would re-fire on every window_closed re-arm, forever. The mark still ratchets UP from
+    live treasury on the next poll (``drawdown``), so an over-correction self-heals; no mark
+    yet means nothing to reconcile (a fresh agent's first buys can't be 'down' from anything)."""
     if int(spent) <= 0:
         return
     st = load_state()

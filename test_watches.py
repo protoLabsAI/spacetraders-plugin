@@ -100,7 +100,7 @@ def test_unknown_frame_counts_conservatively():
     assert W.net_worth(0, [_ship("FRAME_FUTURE_HULL")]) == 25_000
 
 
-# ── liquid treasury (st-drawdown metric: credits + cargo at best in-system SELL value) ──
+# ── liquid treasury (st-drawdown metric: credits + cargo LIQUIDATED into market depth) ──
 
 def _hold(*items):
     # a ship with the given (symbol, units) cargo — hull frame given but must NOT count
@@ -109,9 +109,9 @@ def _hold(*items):
 
 
 def _pm(*rows):
-    # price_map shape: (waypoint, [(symbol, sellPrice[, tradeVolume]), ...]). A tradeVolume
-    # is carried when given, but the sell-value metric IGNORES it (it caps one sale, not the
-    # realizable position — that was blocker 1's undervaluation).
+    # price_map shape: (waypoint, [(symbol, sellPrice[, tradeVolume]), ...]). tradeVolume is
+    # carried when given (the depth model USES it — a buyer clears up to its volume before
+    # the price steps to the next buyer) and omitted → unbounded (that buyer absorbs the rest).
     def _g(t):
         g = {"symbol": t[0], "sellPrice": t[1]}
         if len(t) > 2:
@@ -121,85 +121,113 @@ def _pm(*rows):
             for wp, goods in rows]
 
 
-def test_sell_index_keeps_the_best_buyer_per_good():
-    # Per good, the best (max) sellPrice across all waypoints; a good no market buys is absent.
-    idx = W.sell_index(_pm(("A", [("FUEL", 90), ("IRON", 300)]), ("B", [("FUEL", 110)])))
-    assert idx == {"FUEL": 110, "IRON": 300}       # B's 110 beats A's 90
-    assert "ASSAULT_RIFLES" not in idx
+def test_market_depth_lists_buyers_best_price_first():
+    # Every observed buyer is kept (not collapsed to the max), sorted best-price first, each
+    # with its per-transaction tradeVolume — the book cargo_value liquidates a position into.
+    depth = W.market_depth(_pm(("A", [("FUEL", 90, 40), ("IRON", 300, 10)]),
+                               ("B", [("FUEL", 110, 20)])))
+    assert depth["FUEL"] == [(110, 20), (90, 40)]      # B (110) before A (90)
+    assert depth["IRON"] == [(300, 10)]
 
 
-def test_sell_index_ignores_tradevolume_a_full_position_is_valued():
-    # Blocker 1: tradeVolume caps a single SALE, not the realizable position. A 900-unit
-    # FABRICS hold against a sink posting tradeVolume 60 is valued at ALL 900 × 640, not
-    # 60 × 640 — depth-bounding on tradeVolume re-created the deployed-fleet false positive.
-    idx = W.sell_index(_pm(("A", [("FABRICS", 640, 60)])))
-    assert idx == {"FABRICS": 640}
-    assert W.cargo_value([_hold(("FABRICS", 900))], idx) == 900 * 640
-
-
-def test_sell_index_empty_and_malformed():
-    assert W.sell_index([]) == {} and W.sell_index([{"tradeGoods": None}]) == {}
+def test_market_depth_absent_good_and_unknown_volume():
+    # A good no market buys is simply absent (→ 0 in cargo_value), never a phantom key;
+    # a missing tradeVolume is carried as None (unbounded — we don't invent a cap).
+    depth = W.market_depth([{"waypointSymbol": "A",
+                             "tradeGoods": [{"symbol": "FUEL", "sellPrice": 100}]}])
+    assert depth == {"FUEL": [(100, None)]} and "ASSAULT_RIFLES" not in depth
+    assert W.market_depth([]) == {} and W.market_depth([{"tradeGoods": None}]) == {}
     # a listing with no sellPrice contributes nothing (never a phantom 0-price key)
-    assert W.sell_index([{"waypointSymbol": "A", "tradeGoods": [{"symbol": "FUEL"}]}]) == {}
+    assert W.market_depth([{"waypointSymbol": "A", "tradeGoods": [{"symbol": "FUEL"}]}]) == {}
 
 
-def test_cargo_value_pools_units_across_ships():
-    # Blocker 1: a good's units are ONE fleet-wide position, valued at the best sell price.
-    # Five haulers each holding 60 FABRICS = 300 units × 640, NOT one sink-tradeVolume of 60.
-    idx = W.sell_index(_pm(("A", [("FABRICS", 640, 60)])))
-    assert W.cargo_value([_hold(("FABRICS", 60)) for _ in range(5)], idx) == 300 * 640
+def test_cargo_value_single_buyer_values_the_full_position():
+    # The deployed-fleet false-positive GUARD: a healthy position — even one far larger than
+    # a single importer's per-transaction tradeVolume — is valued IN FULL, because the fleet
+    # clears it over many windows and the sole observed buyer sets the realizable price. 900
+    # FABRICS against one sink posting tradeVolume 60 → all 900 × 640, NOT 60 × 640.
+    depth = W.market_depth(_pm(("A", [("FABRICS", 640, 60)])))
+    assert W.cargo_value([_hold(("FABRICS", 900))], depth) == 900 * 640
+    # pooled across ships is one position: 5 haulers × 60 = 300 units, still full value.
+    assert W.cargo_value([_hold(("FABRICS", 60)) for _ in range(5)], depth) == 300 * 640
+
+
+def test_cargo_value_walks_the_book_overflow_at_the_cheapest_buyer():
+    # A position bigger than the best buyer's volume clears that buyer, then values the
+    # REMAINDER at the next (cheapest observed) buyer's price — not at 0. 100 FUEL: 60 clear
+    # the 500@vol60 buyer, the 40-unit overflow values at the 400 buyer (the last in the book).
+    depth = W.market_depth(_pm(("A", [("FUEL", 500, 60)]), ("B", [("FUEL", 400, 60)])))
+    assert W.cargo_value([_hold(("FUEL", 100))], depth) == 60 * 500 + 40 * 400
+
+
+def test_cargo_value_crashed_primary_masked_by_a_thin_high_still_trips():
+    # Blocker 4 (the false NEGATIVE): 2000 FABRICS, a THIN waypoint Z still posts 640 (vol 20)
+    # while the deep PRIMARY Y has CRASHED to 40 (vol 200). Full-position-at-best-price would
+    # book the whole hoard at Z's 640 = 1.28M and stay DEAF. Depth clears Z's 20 units, then
+    # dumps the 1980-unit remainder at the crashed 40 → ~92k, so the loss surfaces and trips.
+    depth = W.market_depth(_pm(("Z", [("FABRICS", 640, 20)]), ("Y", [("FABRICS", 40, 200)])))
+    worth = W.cargo_value([_hold(("FABRICS", 2000))], depth)
+    assert worth == 20 * 640 + 1980 * 40                       # 92,000, NOT 2000 × 640
+    assert W.drawdown(worth, 1_280_000, 0.5)[0] is True        # 92k < the 640k trip line — trips
+    assert W.drawdown(2000 * 640, 1_280_000, 0.5)[0] is False  # the masked full-price read would NOT
 
 
 def test_cargo_value_unsellable_or_unmapped_good_is_zero():
     # A good with no in-system buyer values at 0, so a collapsed/stranded position reads as a
     # treasury DROP, never a masked holding.
-    idx = W.sell_index(_pm(("A", [("FUEL", 100)])))
-    assert W.cargo_value([_hold(("ASSAULT_RIFLES", 200))], idx) == 0
+    depth = W.market_depth(_pm(("A", [("FUEL", 100)])))
+    assert W.cargo_value([_hold(("ASSAULT_RIFLES", 200))], depth) == 0
 
 
 def test_cargo_value_handles_empty_and_missing_cargo():
-    idx = W.sell_index(_pm(("A", [("FUEL", 100)])))
-    assert W.cargo_value([{"cargo": {"inventory": []}}, {}], idx) == 0
-    assert W.cargo_value([], idx) == 0
+    depth = W.market_depth(_pm(("A", [("FUEL", 100)])))
+    assert W.cargo_value([{"cargo": {"inventory": []}}, {}], depth) == 0
+    assert W.cargo_value([], depth) == 0
 
 
-# ── fresh_sell_index: the window tension (blockers 1 & 3) ─────────────────────────────
-
-def test_fresh_index_falls_back_to_durable_when_nothing_fresh():
-    # Blocker 1: an engine OUTAGE records no fresh prices, so the durable (last-known) window
-    # must keep recently-traded cargo valued — else every good ages out mid-outage, cargo → 0,
-    # and the treasury collapses to raw credits, re-firing the deployed-fleet false positive.
-    assert W.fresh_sell_index([], _pm(("A", [("FABRICS", 640)]))) == {"FABRICS": 640}
-
-
-def test_fresh_index_a_reobserved_collapse_beats_a_stale_high():
-    # Blocker 3 (the false NEGATIVE a loss alarm must never have): FABRICS last read 640 at
-    # waypoint B (>1h old — only in the durable window); a ship then re-observes the market
-    # COLLAPSED to 5 at A (fresh). The fresh low must WIN over the stale high, else
-    # best-across-system books the crashed position at 640 and the loss goes deaf.
-    fresh = _pm(("A", [("FABRICS", 5)]))
-    durable = _pm(("A", [("FABRICS", 5)]), ("B", [("FABRICS", 640)]))
-    assert W.fresh_sell_index(fresh, durable)["FABRICS"] == 5
+def test_best_sell_price_is_the_max_or_zero():
+    # The per-unit sell value S the gate reconcile split marks a bought export down to.
+    pm = _pm(("A", [("FABRICS", 640), ("IRON", 300)]), ("B", [("FABRICS", 700)]))
+    assert W.best_sell_price(pm, "FABRICS") == 700      # max across A and B
+    assert W.best_sell_price(pm, "IRON") == 300
+    assert W.best_sell_price(pm, "GATE_EXPORT") == 0    # no in-system buyer → S=0 (values at 0)
 
 
-def test_fresh_index_a_still_live_fresh_high_is_used():
-    # Symmetry: when the fresh window itself shows a good still selling high, that is what
-    # the cargo is worth — the fresh sighting wins whether it is higher or lower than the
-    # durable fallback.
-    fresh = _pm(("A", [("FABRICS", 700)]))
-    durable = _pm(("B", [("FABRICS", 640)]))
-    assert W.fresh_sell_index(fresh, durable)["FABRICS"] == 700
+# ── fresh_depth: the window tension (engine outage vs. re-observed crash) ─────────────
+
+def test_fresh_depth_falls_back_to_durable_when_nothing_fresh():
+    # An engine OUTAGE records no fresh prices, so the durable (last-known) window must keep
+    # recently-traded cargo valued — else every good ages out mid-outage, cargo → 0, and the
+    # treasury collapses to raw credits, re-firing the deployed-fleet false positive.
+    assert W.fresh_depth([], _pm(("A", [("FABRICS", 640, 60)]))) == {"FABRICS": [(640, 60)]}
+
+
+def test_fresh_depth_a_reobserved_crash_supersedes_the_stale_high():
+    # Blocker 3: FABRICS last read 640 at waypoint B (>1h old — durable only); a ship then
+    # re-observes A CRASHED to 40. The fresh sighting REPLACES the good's stale buyers, so the
+    # crash — not B's stale high — drives the valuation. B's 640 is discarded entirely.
+    fresh = _pm(("A", [("FABRICS", 40, 200)]))
+    durable = _pm(("A", [("FABRICS", 40, 200)]), ("B", [("FABRICS", 640, 20)]))
+    assert W.fresh_depth(fresh, durable)["FABRICS"] == [(40, 200)]
+
+
+def test_fresh_depth_a_still_live_fresh_high_is_used():
+    # Symmetry: a good still selling high in the fresh window is worth that — the fresh
+    # sighting wins whether it is higher or lower than the durable fallback.
+    fresh = _pm(("A", [("FABRICS", 700, 50)]))
+    durable = _pm(("B", [("FABRICS", 640, 60)]))
+    assert W.fresh_depth(fresh, durable)["FABRICS"] == [(700, 50)]
 
 
 def test_treasury_collapse_trips_when_a_reobserved_crash_beats_the_stale_high():
     # Blocker 3 end to end on the pure metric: credits 254k, a 600-unit FABRICS position
     # bought when the market read 640, now re-observed collapsed to 0 at A while B still
-    # carries the stale 640. Valuing at the FRESH crash (not the stale high) drops the
-    # treasury to ~credits, crossing frac 0.5 — the alarm fires on the real loss.
+    # carries the stale 640. fresh_depth discards B → cargo books at the crash (0), dropping
+    # the treasury to ~credits and crossing frac 0.5 — the alarm fires on the real loss.
     ships = [_hold(("FABRICS", 600))]
-    idx = W.fresh_sell_index(_pm(("A", [("FABRICS", 0)])),
-                             _pm(("A", [("FABRICS", 0)]), ("B", [("FABRICS", 640)])))
-    worth = W.treasury_worth(254_000, ships, idx)
+    depth = W.fresh_depth(_pm(("A", [("FABRICS", 0)])),
+                          _pm(("A", [("FABRICS", 0)]), ("B", [("FABRICS", 640)])))
+    worth = W.treasury_worth(254_000, ships, depth)
     assert worth == 254_000                                   # cargo booked at the crash → 0
     assert W.drawdown(worth, 604_000, 0.5)[0] is True         # 254k < 302k trip line
 
@@ -209,19 +237,19 @@ def test_treasury_is_credits_plus_sellable_cargo_and_excludes_hulls():
     # (bought with the credits that left) come back as cargo value at the sink's sell price.
     # The 1M hull frame is DELIBERATELY not counted.
     ships = [_hold(("FABRICS", 400))]
-    idx = W.sell_index(_pm(("A", [("FABRICS", 500)])))
-    assert W.treasury_worth(23_000, ships, idx) == 23_000 + 400 * 500
+    depth = W.market_depth(_pm(("A", [("FABRICS", 500)])))
+    assert W.treasury_worth(23_000, ships, depth) == 23_000 + 400 * 500
     # net_worth (the flatline/goal consumer) DOES count that hull — the two metrics diverge
     # on purpose: a loss alarm tracks recoverable value, a growth goal rewards capability.
-    assert W.net_worth(23_000, ships) > W.treasury_worth(23_000, ships, idx)
+    assert W.net_worth(23_000, ships) > W.treasury_worth(23_000, ships, depth)
 
 
 def test_treasury_crash_still_trips_when_cargo_is_unsellable():
     # credits gone AND cargo unsellable → treasury falls to ~credits so the drawdown ratio
     # crosses frac 0.5 and TRIPS (contrast: hull-counting net_worth would hide it).
     ships = [_hold(("ASSAULT_RIFLES", 200))]
-    idx = W.sell_index(_pm(("A", [("FUEL", 100)])))
-    worth = W.treasury_worth(30_000, ships, idx)
+    depth = W.market_depth(_pm(("A", [("FUEL", 100)])))
+    worth = W.treasury_worth(30_000, ships, depth)
     assert worth == 30_000
     assert W.drawdown(worth, 604_000, 0.5)[0] is True
 
@@ -229,10 +257,11 @@ def test_treasury_crash_still_trips_when_cargo_is_unsellable():
 def test_treasury_working_capital_cycle_does_not_trip():
     # The live false positive: the credits that swung out of the account are sitting as
     # sellable cargo → treasury ≈ the high-water mark → no trip. The sink posts tradeVolume
-    # 60 yet the whole 900-unit hold is valued (tradeVolume is NOT a cap — blocker 1).
+    # 60 yet the whole 900-unit hold is valued (a single observed buyer clears the position
+    # over many windows — depth does NOT clip it to one transaction).
     ships = [_hold(("FABRICS", 900))]
-    idx = W.sell_index(_pm(("A", [("FABRICS", 640, 60)])))
-    worth = W.treasury_worth(23_000, ships, idx)
+    depth = W.market_depth(_pm(("A", [("FABRICS", 640, 60)])))
+    worth = W.treasury_worth(23_000, ships, depth)
     assert worth == 23_000 + 900 * 640                         # 599k, all 900 units valued
     assert W.drawdown(worth, 604_000, 0.5)[0] is False         # 599k vs a 302k trip line
 

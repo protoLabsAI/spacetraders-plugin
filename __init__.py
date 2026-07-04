@@ -160,8 +160,10 @@ def register(registry) -> None:
             # Cargo values off the system price map (host-free sqlite read, no API call),
             # valued PER SHIP AGAINST ITS OWN SYSTEM — a multi-system fleet's cargo must
             # not be priced against ship[0]'s map (→ 0 for anything elsewhere, a second
-            # undercount vector). Each unit is booked at its good's best in-system sell
-            # price, PREFERRING a FRESH observation over a stale one (fresh_sell_index):
+            # undercount vector). Each good's pooled position is LIQUIDATED into the observed
+            # market depth (watches.fresh_depth → cargo_value): best buyers first up to their
+            # tradeVolume, the remainder at the cheapest observed price. The book PREFERS a
+            # FRESH observation over a stale one:
             #   * the DURABLE window (1 day, matching prices.prune's horizon) keeps
             #     recently-traded cargo valued through a multi-hour ENGINE OUTAGE — the
             #     exact incident: capital parked in in-flight cargo while the sell legs
@@ -169,19 +171,20 @@ def register(registry) -> None:
             #     prices, so every good ages out mid-outage → cargo → 0 → the treasury
             #     collapses to raw credits and re-fires the very false positive this metric
             #     exists to kill.
-            #   * the FRESH window (1h) WINS where present, so a re-observed market COLLAPSE
-            #     (the fleet's own oversupply, or another agent dumping a shared-universe
-            #     market) beats a >1h-old high at a different waypoint and the loss can't
-            #     hide behind the stale price — the false negative a loss alarm must never
+            #   * the FRESH window (1h) supersedes a good's stale buyers where present, so a
+            #     re-observed market COLLAPSE (the fleet's own oversupply, or another agent
+            #     dumping a shared-universe market) drives the valuation instead of a >1h-old
+            #     high at a different waypoint — the false negative a loss alarm must never
             #     have. Both are host-free sqlite reads (no new API on the hot path).
-            # We deliberately do NOT bound cargo by per-transaction tradeVolume: that caps a
-            # single SALE, not the total realizable position, and treating it as a hard cap
-            # grossly undervalues a normal multi-hauler / gate-material hold → the exact
-            # deployed-fleet false positive. RESIDUAL (documented, not a bug): a collapse in
-            # a good we hold but NEVER re-observe (a total outage, no market visits at all)
-            # is unvaluable — no data exists to see it with; that window is
-            # st-engine-stopped's job. A first reading (empty map / fresh agent) just sets
-            # the mark, never trips.
+            # Depth (not full-position-at-best-price) is what keeps a crashed PRIMARY market
+            # from hiding behind a THIN waypoint that still posts high: the hoard overflows
+            # the thin volume and the remainder drags to the crashed price. RESIDUAL (honest):
+            # a good held across a crash NEVER re-observed inside the 1-day window still books
+            # at its stale high — no data exists to see the crash with. This is NOT
+            # st-engine-stopped's case while the engine is RUNNING (that watch only fires when
+            # the engine is STOPPED); it is a real, bounded blind spot that self-heals the
+            # moment any ship re-visits the market or the stale row ages out of the 24h window.
+            # A first reading (empty map / fresh agent) just sets the mark, never trips.
             by_system: dict = {}
             for s in ships:
                 sysid = (s.get("nav") or {}).get("systemSymbol")
@@ -190,10 +193,10 @@ def register(registry) -> None:
             for sysid, sys_ships in by_system.items():
                 if not sysid:
                     continue          # can't price a ship with no system → cargo 0 (safe drop)
-                index = watches.fresh_sell_index(
+                depth = watches.fresh_depth(
                     prices.price_map(sysid, max_age=3_600.0),
                     prices.price_map(sysid, max_age=86_400.0))
-                cargo += watches.cargo_value(sys_ships, index)
+                cargo += watches.cargo_value(sys_ships, depth)
             worth = int(credits) + cargo
             frac = float((spec.get("args") or {}).get("frac", 0.5))
             st = watches.load_state()
