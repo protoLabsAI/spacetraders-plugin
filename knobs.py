@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time as _time
 from pathlib import Path
 
 from graph.sdk import DecisionLog, Knobs
@@ -21,8 +22,21 @@ from . import roles as _roles
 
 _log = logging.getLogger("spacetraders.knobs")
 
+
+class _StampedLog(DecisionLog):
+    """DecisionLog that stamps a wall-clock ``ts`` on every record. The dashboard's
+    decision-log tail renders relative times ("4m ago") — the audit trail needs a
+    WHEN, not just a what — and stamping here covers every recorder (knobs, fleet's
+    sell-guard/gate-supply, the watch hooks) without touching their call sites.
+    An explicit ``ts=`` passed by a caller still wins (setdefault)."""
+
+    def record(self, action: str, detail: str = "", **fields):
+        fields.setdefault("ts", _time.time())
+        return super().record(action, detail, **fields)
+
+
 # The audit trail — every control-surface change the strategist makes (tune / strategy / pin).
-DLOG = DecisionLog(cap=40)
+DLOG = _StampedLog(cap=40)
 
 # The tunable engine knobs (the strategist's dials), on the shared Knobs helper. Read live in
 # the engine via KNOBS.get(name). `mining` is a knob too, so a preset can flip it.
