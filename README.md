@@ -24,8 +24,8 @@ extension set, all auto-discovered.
 | **Knowledge** | `LESSONS.md` + `seed_kb.py` (durable lessons) + **epoch-stamped trade-route memory** (`routes.py` — learned routes recall only within the CURRENT universe; a wiped epoch's markets can't mislead) + **self-written lessons** (`lessons.py` — every `lesson_every`-th window the fleet distills its telemetry into one durable lesson via `sdk.complete`) |
 | **Events** (ADR 0039) | the engine broadcasts `spacetraders.*` bus topics — the dashboard live-refreshes on them, the rail icon lights a dot, and any plugin can subscribe without importing this one. See [Events](#events) |
 | **Chat command** | `/spacetraders` — instant fleet status (credits · ships · engine · recent log) with **no model turn**; a user-only control command the agent can't invoke |
-| **Tripwires** (ADR 0067) | seven always-on WATCHes ground-truthed against the live game — universe **reset**, treasury **drawdown**, contract **deadline**, net-worth **flatline**, trade **opportunity**, plus two ops tripwires: **engine stopped** (the autopilot sat STOPPED past a grace period with a token configured — flatline only covers "running but earning nothing") and **API errors** (a bounded client-side tally of non-429 error responses by endpoint *shape*; one endpoint failing the same way ≥10× in 30 min reads as a request-shape bug — the 157×422 `?traits=FUEL_STATION` class — and the trip detail quotes the last concrete request, query string included). A trip wakes the agent in the Activity thread with a playbook prompt; armed at host start + engine start (watches don't survive a restart — the suite must be up while the engine is *down*), self-healing via `window_closed` |
-| **Goal ladder** | 11 goal verifiers (`credits`, `fleet_size`, `cargo_capacity`, `net_worth`, `charted_count`, + the tripwire checks); achieving a rung enqueues a follow-up turn proposing the **next** goal |
+| **Tripwires** (ADR 0067) | eight always-on WATCHes ground-truthed against the live game — universe **reset**, treasury **drawdown**, contract **deadline**, net-worth **flatline**, trade **opportunity**, plus three ops tripwires: **engine stopped** (the autopilot sat STOPPED past a grace period with a token configured — flatline only covers "running but earning nothing"), **API errors** (a bounded client-side tally of non-429 error responses by endpoint *shape*; one endpoint failing the same way ≥10× in 30 min reads as a request-shape bug — the 157×422 `?traits=FUEL_STATION` class — and the trip detail quotes the last concrete request, query string included), and **idle capital** (credits sat over `idle_capital_floor` for the whole lookback with *no* ship purchase and *no* construction delivery — the 2.4M incident where reinvestment silently wedged). A trip wakes the agent in the Activity thread with a playbook prompt; armed at host start + engine start (watches don't survive a restart — the suite must be up while the engine is *down*), self-healing via `window_closed` |
+| **Goal ladder** | 12 goal verifiers (`credits`, `fleet_size`, `cargo_capacity`, `net_worth`, `charted_count`, + the tripwire checks); achieving a rung enqueues a follow-up turn proposing the **next** goal |
 | **A2A card skills** | typed `fleet_report` / `quote_route` (`output_schema` + `result_mime`, finalizer-enforced) — another agent's `delegate_to` gets parseable JSON, not prose. The [Syndicate](docs/syndicate.md) multi-agent runbook builds on them |
 | **Exploration** (ADR 0070) | `st_explore` launches a **detached background campaign**: an `explorer` subagent charts the system's uncharted waypoints (nearest-first sweep) and reports back through the host's background-results pipeline — report card, KB index, Activity-thread nudge. Plus `st_chart`/`st_scan_*`/`st_jump`/`st_warp` and **construction supply** (`st_construction`/`st_supply_construction` — the jump-gate community goal) |
 
@@ -106,7 +106,9 @@ fleet by role, all guarded against loss:
   each independent + spread-guarded, **re-evaluated as markets saturate**, with built-in
   **saturation damping** (≈ one `tradeVolume`/visit, glutted importers skipped, haulers
   diversified across the top routes) so it never crashes its own routes;
-- profit is **reinvested into haulers** once capital is comfortable.
+- profit is **reinvested into haulers** once capital is comfortable — through the
+  availability-aware **capital-deployment ladder** below, and surplus beyond
+  `gate_buffer` funds the system's **jump-gate construction**.
 
 It **learns**: each discovered route is remembered in the knowledge store and recalled
 before re-scanning, so every window — and every fresh start — is smarter than the last.
@@ -132,6 +134,33 @@ export→import route refills forever. So `best_route` ranks by **margin × trad
 (per-cycle throughput), not raw spread: a 10% route moving 60 units beats a 50% one capped
 at 5. Cross-market `EXCHANGE` spreads are only a fallback when no export→import pair exists.
 
+### Capital deployment (v2.5) — the ladder, the gate rung, and when it holds cash
+
+Surplus credits are **deployed, not hoarded** — and a watch trips if they ever sit idle:
+
+- **The reinvest ladder** runs once per window, rungs in priority order, each gated on
+  affordability (`reserve_floor` is the hard cash floor; the `*_buffer` knobs are comfort
+  thresholds): **probe** (while the price map is under `map_target`), **heavy freighter**
+  (once over `heavy_buffer` with no long-range hull — range unlocks far contracts/routes),
+  **light hauler** (over `buy_buffer` — the scaling default). The ladder is
+  **availability-aware**: a rung whose hull *no in-system yard sells* falls through to the
+  next rung the **same window** (yard stock is scanned once per window, never cached across
+  windows — yards restock). Before v2.5 that wedge was live: at ≥1.5M credits the
+  heavy-freighter rung matched, no local yard sold one, and reinvest bought *nothing*.
+- **The gate-supply rung**: when the home system's **jump gate is under construction** and
+  credits clear `gate_buffer` (default 1M), **one spare hauler per window** (never the
+  contract lead) buys the site's missing materials at in-system markets and delivers them
+  (`construction_supplied` on the bus). Spend is floored twice — never below
+  `max(reserve_floor, buy_buffer/2)` and never more than `max_spend_frac` of the treasury —
+  so gate spend can't starve trading. A material **no in-system market sells** is logged
+  once per window and skipped, never wedged on.
+- **When it holds cash** (all deliberate): under the buffers, at `max_ships`, when no
+  in-system yard sells *any* affordable rung, or when the gate needs only unsourceable
+  goods. If that hold persists — credits above `idle_capital_floor` for the whole lookback
+  with **no** ship purchase and **no** gate delivery — the **`st-idle-capital`** tripwire
+  wakes the agent to retune (`max_ships`, `gate_buffer`) or to say explicitly why holding
+  is right.
+
 ## Events
 
 The engine publishes to the protoAgent event bus (ADR 0039) under the `spacetraders.`
@@ -152,6 +181,7 @@ Payload contracts (until manifest-typed event schemas land — protoAgent
 | `spacetraders.window_closed` | `{minutes, credits_start, credits_end, gained, per_hour, ships}` | every engine window (ship *count*, not detail — bus payloads stay light) |
 | `spacetraders.trade_executed` | `{ship, good, buy_at, sell_at, units}` | a buy→haul→sell round trip completes |
 | `spacetraders.ship_purchased` | `{ship, type, yard}` | reinvestment buys a hull |
+| `spacetraders.construction_supplied` | `{ship, good, units, site}` | the gate-supply rung delivers materials to the construction site |
 | `spacetraders.reset_recovered` | `{status}` | the watchdog re-registered after a universe wipe |
 
 ## Intentionally NOT min-maxed — room to make it yours

@@ -313,3 +313,44 @@ def test_flatline_reflex_rate_limited_by_wall_clock():
     assert not due
     due, st2 = W.flatline_reflex_due(st, 1000.0 + 2701)
     assert due and st2["flatline_last_fired"] == 3701.0
+
+
+# ── v2.5: st-idle-capital (the 2.4M wedge: capital stopped moving, nothing tripped) ──
+
+def test_idle_capital_below_floor_clears_the_clock():
+    assert W.idle_capital(100_000, 625_000, 500.0, None, 1_000.0, 5_400.0) == (False, None)
+
+
+def test_idle_capital_first_over_floor_sighting_starts_clock_without_tripping():
+    assert W.idle_capital(2_400_000, 625_000, None, None, 1_000.0, 5_400.0) == (False, 1_000.0)
+
+
+def test_idle_capital_quiet_past_lookback_trips():
+    # The live shape: 2.4M credits over the floor for hours, no buy, no gate delivery.
+    met, since = W.idle_capital(2_400_000, 625_000, 1_000.0, None, 6_500.0, 5_400.0)
+    assert met is True and since == 1_000.0
+
+
+def test_idle_capital_exactly_at_lookback_is_still_inside_it():
+    # Strict > — the engine_stopped_too_long boundary convention.
+    assert W.idle_capital(2_400_000, 625_000, 1_000.0, None, 6_400.0, 5_400.0)[0] is False
+
+
+def test_idle_capital_deployment_inside_lookback_holds_the_trip():
+    # A ship bought (or gate supplied) 3.5k s ago proves money is moving — no trip.
+    assert W.idle_capital(2_400_000, 625_000, 1_000.0, 3_000.0, 6_500.0, 5_400.0)[0] is False
+    # A STALE deployment (older than the lookback) doesn't hold it off.
+    assert W.idle_capital(2_400_000, 625_000, 1_000.0, 1_000.0, 6_500.0, 5_400.0)[0] is True
+
+
+def test_stamp_deployment_persists_ground_truth(tmp_path, monkeypatch):
+    monkeypatch.setattr(W, "_state_path", lambda: tmp_path / "state.json")
+    W.save_state({"high_water": 1})           # stamping must not clobber sibling state
+    W.stamp_deployment(1234.5)
+    assert W.load_state() == {"high_water": 1, "last_deployment": 1234.5}
+
+
+def test_idle_capital_spec_is_armed_with_the_suite():
+    spec = next(s for s in W.WATCH_SPECS if s["watch_id"] == "st-idle-capital")
+    assert spec["verifier"] == "spacetraders:idle_capital"
+    assert spec["verifier_args"]["lookback_s"] > 0

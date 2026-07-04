@@ -315,9 +315,58 @@ def register(registry) -> None:
             return VerifyResult(met, detail, detail)
 
         registry.register_goal_verifier("spacetraders:engine_stopped", _verify_engine_stopped)
+
+        async def _verify_idle_capital(spec, ctx):
+            # Met = credits sat ABOVE the idle floor for the whole lookback with NO
+            # capital deployment (ship bought / gate supplied — the engine stamps
+            # ``last_deployment`` on both). The over-floor clock persists in the watch
+            # state file (the engine_stopped_since idiom); the floor reads the
+            # idle_capital_floor knob live so st_tune steers the tripwire too. This is
+            # the 2.4M incident's watch: max_ships reached AND the reinvest ladder
+            # wedged, so capital silently stopped moving — nothing tripped.
+            import time
+
+            from graph.goals.types import VerifyResult
+
+            from . import watches
+            from .client import call
+            try:
+                credits = (await call("GET", "/my/agent")).get("credits", 0)
+            except Exception as e:  # noqa: BLE001
+                return VerifyResult(False, f"could not read credits: {e}", "")
+            args = spec.get("args") or {}
+            floor = args.get("floor")
+            if floor is None:
+                from .knobs import KNOBS
+                floor = KNOBS.get("idle_capital_floor")
+            lookback = float(args.get("lookback_s", 5400.0))
+            st = watches.load_state()
+            now = time.time()
+            met, since = watches.idle_capital(
+                credits, int(floor), st.get("capital_over_floor_since"),
+                st.get("last_deployment"), now, lookback)
+            if since != st.get("capital_over_floor_since"):
+                if since is None:
+                    st.pop("capital_over_floor_since", None)
+                else:
+                    st["capital_over_floor_since"] = since
+                watches.save_state(st)
+            if credits <= int(floor):
+                detail = f"credits {credits:,} at/below the idle floor {int(floor):,} — capital is working"
+            elif met:
+                detail = (f"credits {credits:,} sat over {int(floor):,} for "
+                          f"{(now - (since or now)) / 60:.0f} min with no deployment "
+                          f"(lookback {lookback / 60:.0f} min)")
+            else:
+                detail = (f"credits {credits:,} over the floor — quiet for "
+                          f"{(now - max(since or now, st.get('last_deployment') or 0)) / 60:.0f} "
+                          f"of {lookback / 60:.0f} min")
+            return VerifyResult(met, detail, detail)
+
+        registry.register_goal_verifier("spacetraders:idle_capital", _verify_idle_capital)
         log.info("[spacetraders] registered tripwire verifiers: net_worth, drawdown, "
                  "reset_detected, contract_deadline, opportunity, charted_count, "
-                 "api_errors, engine_stopped")
+                 "api_errors, engine_stopped, idle_capital")
 
     # Goal hook (ADR 0028, PR3) — when the operator's substrate goal is achieved, wind
     # down the self-perpetuating engine. This is why WHEN to stop isn't hardcoded in the

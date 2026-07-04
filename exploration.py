@@ -68,6 +68,36 @@ def construction_gaps(construction: dict) -> list[dict]:
     return out
 
 
+def gate_under_construction(waypoints: list[dict]) -> str | None:
+    """The first waypoint still being BUILT (``isUnderConstruction``) — the jump-gate
+    community goal the engine's gate-supply rung feeds. The caller passes a
+    type-filtered (JUMP_GATE) list; only the construction flag is judged here, so the
+    helper stays honest if the API grows other constructible types."""
+    for w in waypoints or []:
+        if w.get("isUnderConstruction"):
+            return w.get("symbol")
+    return None
+
+
+def gate_spend_budget(credits: int, reserve_floor: int, buy_buffer: int,
+                      max_spend_frac: float | None, gate_buffer: int) -> int:
+    """How much a gate-supply run may spend THIS window without starving trading.
+
+    Zero below ``gate_buffer`` — gate supply is a SURPLUS-capital behavior, never a
+    priority over working capital. Above it, spend is bounded twice: never let credits
+    drop below ``max(reserve_floor, buy_buffer / 2)`` (the trade engine's cash cushion
+    — reserve_floor alone is the *survival* floor, far too low to keep haulers buying),
+    and never commit more than ``max_spend_frac`` of the treasury in one window (the
+    same working-capital doctrine as goods buys; ``None`` disables it, the knob-missing
+    convention ``_buy`` uses). Pure — host-free testable.
+    """
+    if credits < gate_buffer:
+        return 0
+    floor = max(int(reserve_floor), int(buy_buffer) // 2)
+    frac = 1.0 if max_spend_frac is None else float(max_spend_frac)
+    return max(0, int(min(credits - floor, frac * credits)))
+
+
 def campaign_brief(system: str, targets: list[dict], *, probe: str) -> str:
     """The background explorer's marching orders — a bounded, concrete worklist (a
     detached worker with a vague brief wanders; one with a checklist finishes)."""

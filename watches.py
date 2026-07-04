@@ -1,6 +1,6 @@
 """Tripwire watches (ADR 0067) — the fleet's always-on reflexes.
 
-Seven concurrent WATCHes, each ground-truthed by a plugin verifier against the live
+Eight concurrent WATCHes, each ground-truthed by a plugin verifier against the live
 game (never the engine's own story — the strategist taught us self-reports confabulate,
 see docs/engine-rewrite.md). When one trips, its ``run_prompt`` fires as an agent turn
 in the durable Activity thread — the reflex arc is: poll → trip → wake the brain.
@@ -17,6 +17,10 @@ in the durable Activity thread — the reflex arc is: poll → trip → wake the
   nothing"; this covers "not running at all" — the hour of 375k idle credits)
 * ``st-api-errors``        — one endpoint keeps failing the same way (client error
   tally) → diagnose a likely request-shape bug (the 157×422 traits=FUEL_STATION class)
+* ``st-idle-capital``      — credits sat over the idle floor for the whole lookback
+  with NO deployment (ship bought / gate supplied) → find why capital stopped moving
+  (the 2.4M incident: max_ships reached AND the reinvest ladder wedged on an unsold
+  hull type, so reinvestment silently bought nothing every window)
 
 Pure predicate helpers live here (host-free tests, like roles.py); the async verifier
 closures that wrap them with ``client.call`` + ``VerifyResult`` are registered in
@@ -180,6 +184,37 @@ def engine_stopped_too_long(running: bool, has_token: bool, stopped_since: float
     if stopped_since is None:
         return (False, now)
     return (now - stopped_since > min_stopped_s, stopped_since)
+
+
+def idle_capital(credits: int, floor: int, over_since: float | None,
+                 last_deployment: float | None, now: float,
+                 lookback_s: float) -> tuple[bool, float | None]:
+    """(met?, new_over_since). Met = credits sat ABOVE ``floor`` for the ENTIRE lookback
+    with NO capital deployment (a ship purchase or a construction delivery — the engine
+    stamps ``last_deployment`` on both) inside it. The over-floor clock starts at the
+    first above-floor sighting and clears the moment credits dip below the floor (the
+    ``engine_stopped_since`` idiom: the verifier persists it — ground truth owns its own
+    history). A deployment inside the lookback proves money is MOVING, so it holds the
+    trip off exactly like a dip does — the watch is about capital that stopped working,
+    not about being rich."""
+    if credits <= floor:
+        return (False, None)
+    if over_since is None:
+        return (False, now)
+    quiet_start = max(over_since, last_deployment or 0.0)
+    return (now - quiet_start > lookback_s, over_since)
+
+
+def stamp_deployment(now: float | None = None) -> None:
+    """Record that capital was DEPLOYED (a hull bought, a gate delivery landed) — the
+    evidence st-idle-capital needs to stay quiet. Called from the engine's two deploy
+    paths (``fleet._buy_ship_at_yard`` success, ``fleet.job_gate_supply`` delivery);
+    persistence failures are already swallowed by save_state (advisory state, never a
+    reason to fail a buy)."""
+    import time as _t
+    st = load_state()
+    st["last_deployment"] = float(now if now is not None else _t.time())
+    save_state(st)
 
 
 def best_margin_pct(routes: list[dict]) -> float:
@@ -353,6 +388,24 @@ WATCH_SPECS: list[dict] = [
             "weeks. Diagnose from the tally detail + the engine log (st_report), write a "
             "lesson (memory_ingest) quoting the exact request so the shape is never retried "
             "blind, and if it IS a plugin defect say so explicitly so the operator ships a fix."
+        ),
+    },
+    {
+        "watch_id": "st-idle-capital",
+        "condition": "capital is piling up idle — over the floor all lookback, nothing deployed",
+        "verifier": "spacetraders:idle_capital",
+        "verifier_args": {"lookback_s": 5400.0},
+        "interval_s": 900,
+        "run_prompt": (
+            "TRIPWIRE st-idle-capital: capital is piling up idle — credits sat above the "
+            "idle_capital_floor for the whole lookback with NO ship purchase and NO "
+            "construction delivery. Check st_report and the reinvest ladder state from "
+            "GROUND TRUTH: likely causes are the max_ships cap being reached (consider "
+            "st_tune max_ships), a wedged rung (a hull type no in-system yard sells — the "
+            "ladder logs 'falling through'), or gate supply stalled on a missing source "
+            "(the engine logs which good has no in-system seller). Diagnose, then either "
+            "DEPLOY the capital (retune max_ships/gate_buffer, supply the gate) or say "
+            "explicitly why holding cash is right at this moment."
         ),
     },
 ]

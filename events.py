@@ -15,6 +15,7 @@ the README until typed event contracts land — protoAgent #1636):
 * ``window_closed``   — {minutes, credits_start, credits_end, gained, per_hour, ships}
 * ``trade_executed``  — {ship, good, buy_at, sell_at, units}
 * ``ship_purchased``  — {ship, type, yard}
+* ``construction_supplied`` — {ship, good, units, site} (the gate-supply rung delivered)
 * ``reset_recovered`` — {status}
 
 Consumers today: the Fleet dashboard (live refresh over the iframe event bridge) and the

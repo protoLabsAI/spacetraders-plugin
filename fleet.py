@@ -979,26 +979,40 @@ _SHIP_COST = {"SHIP_PROBE": 40_000, "SHIP_LIGHT_HAULER": 450_000, "SHIP_HEAVY_FR
 _LONG_RANGE_FUEL = 1500   # a hull with this fuel cap can reach far contracts/routes a hauler can't
 
 
-async def _buy_ship_at_yard(ships: list, system: str, ship_type: str, *, log=None) -> bool:
-    """Ferry a free-flying probe (or any ship) to a shipyard that SELLS ``ship_type`` and buy it.
-    Best-effort. Picks a yard whose ``shipTypes`` includes the type — buying at the first
-    shipyard regardless used to silently error + no-op when that yard didn't stock it."""
+async def _yard_stock(system: str) -> dict:
+    """``{ship_type: yard_waypoint}`` for every hull type an in-system shipyard actually
+    SELLS — scanned ONCE per reinvest pass and never cached across windows (yards restock
+    and change). The ladder consults this so an affordable-but-unsold rung can fall
+    through to the next rung the SAME window instead of ending reinvestment (the live
+    ≥1.5M wedge: the heavy-freighter rung matched, no X1-FX92 yard sells one, the buy
+    skipped, and the elif chain never reached the light-hauler rung — reinvest bought
+    NOTHING every window)."""
+    stock: dict = {}
     try:
         yards = await C.call("GET", f"/systems/{system}/waypoints",
                              params={"traits": "SHIPYARD", "limit": 20})
     except C.SpaceTradersError:
-        return False
-    if not yards:
-        return False
-    yard = None
-    for y in yards:
+        return stock
+    for y in yards or []:
         try:
             sy = await C.call("GET", f"/systems/{system}/waypoints/{y['symbol']}/shipyard")
         except C.SpaceTradersError:
             continue
-        if any(t.get("type") == ship_type for t in sy.get("shipTypes", [])):
-            yard = y["symbol"]
-            break
+        for t in sy.get("shipTypes", []) or []:
+            stock.setdefault(t.get("type"), y["symbol"])
+    return stock
+
+
+async def _buy_ship_at_yard(ships: list, system: str, ship_type: str, *,
+                            yard: str | None = None, log=None) -> bool:
+    """Ferry a free-flying probe (or any ship) to a shipyard that SELLS ``ship_type`` and buy it.
+    Best-effort. Picks a yard whose ``shipTypes`` includes the type — buying at the first
+    shipyard regardless used to silently error + no-op when that yard didn't stock it.
+    Pass ``yard`` when the caller already scanned availability (``_yard_stock``) so the
+    ladder doesn't re-walk every shipyard per rung."""
+    if yard is None:
+        stock = await _yard_stock(system)
+        yard = stock.get(ship_type)
     if yard is None:
         if log:
             log(f"reinvest skipped: no shipyard in {system} sells {ship_type}")
@@ -1011,6 +1025,8 @@ async def _buy_ship_at_yard(ships: list, system: str, ship_type: str, *, log=Non
         if log:
             log(f"reinvest: bought {r['ship']['symbol']} ({ship_type}) @ {yard}")
         E.emit("ship_purchased", {"ship": r["ship"]["symbol"], "type": ship_type, "yard": yard})
+        from . import watches as _W
+        _W.stamp_deployment()   # st-idle-capital's ground truth: capital was deployed
         return True
     except C.SpaceTradersError as e:
         if log:
@@ -1021,7 +1037,15 @@ async def _buy_ship_at_yard(ships: list, system: str, ship_type: str, *, log=Non
 async def _maybe_reinvest(ships: list, system: str, *, log=None) -> None:
     """Self-scaling reinvestment: fill the price map FIRST with cheap probes (parallel
     scouting → arbitrage surfaces sooner), then scale trade with haulers once the map is
-    covered and capital is comfortable. Every buy also keeps credits at/above reserve_floor."""
+    covered and capital is comfortable. Every buy also keeps credits at/above reserve_floor.
+
+    AVAILABILITY-AWARE LADDER (v2.5): the rungs are tried in priority order as a LOOP,
+    not an elif chain — a rung whose hull no in-system yard SELLS cannot EXECUTE, so it
+    falls through to the next rung the SAME window. The old chain wedged live at ≥1.5M
+    credits: the heavy-freighter rung matched (affordable), no X1-FX92 yard sells one,
+    the buy skipped, and control never reached the light-hauler rung — reinvest bought
+    nothing every window while capital piled up. Yard stock is scanned once per pass
+    (``_yard_stock``), never cached across windows — yards restock/change."""
     if len(ships) >= KNOBS.get("max_ships"):
         return
     credits = await _credits()
@@ -1038,16 +1062,158 @@ async def _maybe_reinvest(ships: list, system: str, *, log=None) -> None:
     coverage = prices.stats(system).get("markets", 0)
     probes = sum(1 for s in ships if s["fuel"].get("capacity", 0) == 0)
     have_long_range = any(s["fuel"].get("capacity", 0) >= _LONG_RANGE_FUEL for s in ships)
-    if coverage < KNOBS.get("map_target") and probes < KNOBS.get("max_probes"):
-        if _affordable("SHIP_PROBE", "probe_buffer"):
-            await _buy_ship_at_yard(ships, system, "SHIP_PROBE", log=log)
-    elif not have_long_range and _affordable("SHIP_HEAVY_FREIGHTER", "heavy_buffer"):
-        # Range-upgrade rung: once very comfortable and still all short-range haulers, buy a
-        # long-range HEAVY_FREIGHTER (2300 fuel + big hold) — far contracts/routes a 600-fuel
-        # light hauler can't reach (and the drift-cap correctly declines) become workable.
-        await _buy_ship_at_yard(ships, system, "SHIP_HEAVY_FREIGHTER", log=log)
-    elif _affordable("SHIP_LIGHT_HAULER", "buy_buffer"):
-        await _buy_ship_at_yard(ships, system, "SHIP_LIGHT_HAULER", log=log)
+    # The rungs, priority-first — the same policy the elif chain encoded (scouting
+    # coverage, then range, then scale), each ``(type, comfort-buffer knob, gate)``:
+    #   • probe rung while the price map is thin (arbitrage needs coverage);
+    #   • range-upgrade HEAVY_FREIGHTER (2300 fuel + big hold) once very comfortable and
+    #     still all short-range — far contracts/routes the drift-cap declines open up;
+    #   • LIGHT_HAULER — the scaling default.
+    ladder = [
+        ("SHIP_PROBE", "probe_buffer",
+         coverage < KNOBS.get("map_target") and probes < KNOBS.get("max_probes")),
+        ("SHIP_HEAVY_FREIGHTER", "heavy_buffer", not have_long_range),
+        ("SHIP_LIGHT_HAULER", "buy_buffer", True),
+    ]
+    stock: dict | None = None   # lazy: scan yards only once a rung actually needs them
+    for ship_type, buffer_knob, gate in ladder:
+        if not gate or not _affordable(ship_type, buffer_knob):
+            continue
+        if stock is None:
+            stock = await _yard_stock(system)
+        if ship_type not in stock:
+            # Execution-skip: the rung can't run HERE, so the next rung gets its turn
+            # this window (the wedge fix) — never a silent end to reinvestment.
+            if log:
+                log(f"reinvest: no shipyard in {system} sells {ship_type} — falling through")
+            continue
+        # One buy attempt per window, win or lose: a failed travel/purchase is a
+        # different problem than an unsold hull, and cascading buy attempts here
+        # could stack purchases the cash guards sized independently.
+        await _buy_ship_at_yard(ships, system, ship_type, yard=stock[ship_type], log=log)
+        return
+
+
+# ── gate supply — surplus capital builds the jump gate (v2.5 capital deployment) ─────
+# The system's jump gate under construction (X1-FX92-I59: 1,280 FAB_MATS + 400
+# ADVANCED_CIRCUITRY) is the only path to heavy freighters and multi-system trade —
+# and until v2.5 no engine policy spent surplus on it despite the st_construction /
+# st_supply_construction tools existing. This rung closes that: when the treasury
+# clears gate_buffer, ONE spare hauler per window buys missing materials in-system
+# and delivers them, floors respected, so gate spend can never starve trading.
+
+
+async def _gate_under_construction(system: str) -> str | None:
+    """The system's under-construction JUMP_GATE waypoint, or None. One cheap filtered
+    waypoint call — checked only after the treasury clears gate_buffer."""
+    try:
+        wps = await C.call("GET", f"/systems/{system}/waypoints",
+                           params={"type": "JUMP_GATE", "limit": 20})
+    except C.SpaceTradersError:
+        return None
+    from .exploration import gate_under_construction
+    return gate_under_construction(wps or [])
+
+
+def _gate_ship(traders: list, gate_wp: str | None, credits: int, gate_buffer) -> str | None:
+    """The ONE hauler this window's gate rung may use — the LAST trader, never the
+    contract lead (traders[0]), and only when a spare exists (≥2 traders). None ⇒ no
+    gate run this window. The one-hauler cap is the starvation guard: contracts and
+    every other route run exactly as before. Pure — host-free testable."""
+    if not gate_wp or credits < (gate_buffer or 0) or len(traders) < 2:
+        return None
+    return traders[-1].get("symbol")
+
+
+async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) -> str:
+    """Buy the gate's missing materials at in-system markets and deliver them to the
+    construction site, round trip after round trip until the window ends or a guard
+    stops it. Every round re-reads the site (other agents supply it too) and re-budgets
+    from LIVE credits (``gate_spend_budget`` — never below max(reserve_floor,
+    buy_buffer/2), never more than max_spend_frac of the treasury). A missing good with
+    no in-system source is logged ONCE per window and skipped — never a wedge; when no
+    gap good has a source the job ends cleanly."""
+    from .exploration import construction_gaps, gate_spend_budget
+    system = T._system_of(gate_wp)
+    runs, delivered = 0, 0
+    no_source: set = set()   # goods proven/presumed unsourceable — logged once per window
+    while _now() < deadline:
+        try:
+            site = await C.call("GET", f"/systems/{system}/waypoints/{gate_wp}/construction")
+        except C.SpaceTradersError as e:
+            return f"gate supply stopped — couldn't read the site ({e})"
+        gaps = construction_gaps(site if isinstance(site, dict) else {})
+        if not gaps:
+            return (f"gate {gate_wp} needs nothing — construction complete "
+                    f"({runs} run(s), {delivered} units)")
+        budget = gate_spend_budget(await _credits(), KNOBS.get("reserve_floor") or 0,
+                                   KNOBS.get("buy_buffer") or 0, KNOBS.get("max_spend_frac"),
+                                   KNOBS.get("gate_buffer") or 0)
+        if budget <= 0:
+            return (f"gate supply holding — treasury at/below the gate floors "
+                    f"({runs} run(s), {delivered} units delivered)")
+        # First gap good an in-system market actually SELLS (st_find_market's buy side —
+        # exports/exchange). An unproven scan (incomplete pagination / a lost market GET)
+        # is treated like no source: skip THIS window, retry next — never buy blind.
+        pick = None
+        for g in gaps:
+            good = g["good"]
+            if good in no_source:
+                continue
+            try:
+                sources, _ = await T._good_markets(system, good)
+                why = "no in-system market sells it"
+            except C.SpaceTradersError as e:
+                sources, why = [], f"source scan unproven ({e})"
+            if sources:
+                pick = (good, g["missing"], sources[0])
+                break
+            no_source.add(good)
+            if log:
+                log(f"{sym}: gate needs {g['missing']}×{good} but {why} — "
+                    f"skipping it this window")
+        if pick is None:
+            missing = ", ".join(g["good"] for g in gaps)
+            return (f"gate supply skipped — no in-system source for any missing good "
+                    f"({missing}) ({runs} run(s), {delivered} units)")
+        good, missing, src = pick
+        if not await travel_to(sym, src, log=log):
+            return (f"gate supply stopped — couldn't reach source {src} "
+                    f"({runs} run(s), {delivered} units)")
+        await _dump_except(sym, good, log=log)
+        price, _ = await _good_price(src, good)
+        if not price:
+            no_source.add(good)   # can't read a live price → don't buy blind; try another good
+            continue
+        s = await _ship(sym)
+        room = s["cargo"]["capacity"] - s["cargo"]["units"]
+        want = min(room, missing, budget // price)
+        if want <= 0:
+            return (f"gate supply holding — budget {budget:,} cr won't buy a unit of "
+                    f"{good} @ {price} ({runs} run(s), {delivered} units)")
+        await _buy(sym, good, want, log=log)
+        held = await _held(sym, good)
+        if held == 0:
+            return (f"gate supply stopped — couldn't buy {good} at {src} "
+                    f"({runs} run(s), {delivered} units)")
+        if not await travel_to(sym, gate_wp, log=log):
+            return f"bought {held}×{good} but couldn't reach the gate {gate_wp} — holding"
+        try:
+            await C.call("POST", f"/my/ships/{sym}/dock")
+            await C.call("POST",
+                         f"/systems/{system}/waypoints/{gate_wp}/construction/supply",
+                         json={"shipSymbol": sym, "tradeSymbol": good, "units": held})
+        except C.SpaceTradersError as e:
+            return f"gate delivery failed at {gate_wp} ({e}) — holding {held}×{good}"
+        runs += 1
+        delivered += held
+        from . import watches as _W
+        _W.stamp_deployment()   # st-idle-capital's other deploy path
+        E.emit("construction_supplied",
+               {"ship": sym, "good": good, "units": held, "site": gate_wp})
+        DLOG.record("gate-supply", f"{sym}: delivered {held}×{good} to {gate_wp}")
+        if log:
+            log(f"{sym}: delivered {held}×{good} to the gate ({delivered} this window)")
+    return f"{runs} gate-supply run(s), {delivered} units to {gate_wp}"
 
 
 def _d2(a: dict, b: dict) -> int:
@@ -1287,6 +1453,18 @@ async def autopilot(minutes: float, *, log=None) -> dict:
             elif system and market_wps:
                 jobs[s["symbol"]] = _trade_loop(s["symbol"], deadline, system, market_wps, log=log)
     if traders:
+        # Gate-supply rung (v2.5): once the treasury clears gate_buffer AND the home
+        # system's jump gate is under construction, ONE spare hauler (never the contract
+        # lead — _gate_ship enforces both caps) hauls construction materials this window
+        # instead of its trade route. The plan KEEPS its route assignment (position
+        # hysteresis intact) — the ship just serves gate duty for the window, exactly
+        # like the mining fallback borrows a hull without rewriting the plan.
+        gate_ship = None
+        if system and len(traders) >= 2 and start_credits >= (KNOBS.get("gate_buffer") or 0):
+            gate_wp = await _gate_under_construction(system)
+            gate_ship = _gate_ship(traders, gate_wp, start_credits, KNOBS.get("gate_buffer"))
+            if gate_ship:
+                jobs[gate_ship] = job_gate_supply(gate_ship, gate_wp, deadline, log=log)
         lead = traders[0]["symbol"]
         la = _pa.get(lead) or {}
         if la.get("role") == "trade":
@@ -1307,6 +1485,8 @@ async def autopilot(minutes: float, *, log=None) -> dict:
         # top-N routes (no saturation pile-up). A hauler the plan left without a fresh route
         # (fewer fresh routes than haulers) grabs the best available via the re-ranking loop.
         for s in traders[1:]:
+            if s["symbol"] == gate_ship:   # on gate duty this window — job already set
+                continue
             if not (system and market_wps):
                 continue
             route = _pa.get(s["symbol"], {}).get("route")

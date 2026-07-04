@@ -1,6 +1,6 @@
 id: spacetraders
 name: SpaceTraders
-version: 2.4.3
+version: 2.5.0
 description: >-
   Play the live SpaceTraders v2 API (https://spacetraders.io) — a persistent,
   shared galactic economy. A FULL-BUNDLE plugin (ADR 0027): 30 fleet/market/mining/
@@ -24,6 +24,7 @@ emits:
   - window_closed
   - trade_executed
   - ship_purchased
+  - construction_supplied
   - reset_recovered
 # Own-bus subscriptions (reactive housekeeping): window_closed re-arms the tripwire
 # suite (a met watch finishes host-side); reset_recovered clears epoch-scoped state.
