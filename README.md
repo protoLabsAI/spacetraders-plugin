@@ -148,16 +148,27 @@ Surplus credits are **deployed, not hoarded** — and a watch trips if they ever
   windows — yards restock). Before v2.5 that wedge was live: at ≥1.5M credits the
   heavy-freighter rung matched, no local yard sold one, and reinvest bought *nothing*.
 - **The gate-supply rung**: when the home system's **jump gate is under construction** and
-  credits clear `gate_buffer` (default 1M), **one spare hauler per window** (never the
-  contract lead) buys the site's missing materials at in-system markets and delivers them
+  **live** credits (read after the window's reinvest buy — the window-open snapshot goes
+  stale the moment a hull is bought) clear `gate_buffer` (default 1M), **one spare hauler
+  per window** (never the contract lead, never one whose hold is full of trade cargo) buys
+  the site's missing materials at in-system markets and delivers them
   (`construction_supplied` on the bus). Sources come from the **cached price map** (the
-  probes' recorded market visits) with a live market sweep only as fallback, memoized per
-  window — gate supply never re-scans every market per trip. Spend is floored twice —
-  never below `max(reserve_floor, buy_buffer/2)` and never more than `max_spend_frac` of
-  the treasury — so gate spend can't starve trading. A material **no in-system market
-  sells** is logged once per window and skipped, never wedged on. Materials a cut window
-  left in the hold are **delivered first** next run — paid-for cargo is never dumped or
-  stranded by the budget gate.
+  probes' recorded market visits), memoized per window: a source that shows **no live
+  price** (a stale row — the good left its listings) is dropped with a log and the next
+  candidate tried, and only when every cached seller dies does the good get its **one live
+  market sweep** per window — gate supply never re-scans every market per trip, and a
+  stale cache can never produce a false "no in-system source" verdict while a real seller
+  exists. Spend is floored twice — never below `max(reserve_floor, buy_buffer/2)` and
+  never more than `max_spend_frac` of the treasury — so gate spend can't starve trading,
+  and every deliberate spend (materials *and* hull purchases) **steps the `st-drawdown`
+  high-water mark down** by the amount, so deployment never reads as a treasury crash. A
+  material with **no workable source** is logged once per window (price-fail path
+  included) and skipped, never wedged on. Paid-for cargo is never dumped: materials a cut
+  window left in the hold re-draft their hauler to gate duty next window **regardless of
+  the treasury** (carrier-first dispatch) and are **delivered first**, and a drafted
+  hauler's unsold **trade tail rides along** untouched (the v2.4.x sell-guard doctrine) —
+  shopping fills only the free room, a full hold hands the window back to the ship's
+  route.
 - **When it holds cash** (all deliberate): under the buffers, at `max_ships`, when no
   in-system yard sells *any* affordable rung, or when the gate needs only unsourceable
   goods. If that hold persists — credits above `idle_capital_floor` for the whole lookback

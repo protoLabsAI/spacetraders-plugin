@@ -365,3 +365,31 @@ def test_idle_capital_spec_is_armed_with_the_suite():
     spec = next(s for s in W.WATCH_SPECS if s["watch_id"] == "st-idle-capital")
     assert spec["verifier"] == "spacetraders:idle_capital"
     assert spec["verifier_args"]["lookback_s"] > 0
+
+
+def test_reconcile_deployment_steps_the_drawdown_mark_down_by_the_spend(tmp_path, monkeypatch):
+    # The live shape: high-water 2.4M puts the trip line at 1.2M while the gate rung is
+    # LICENSED to spend down to gate_buffer (1M) — deliberate deployment would trip
+    # st-drawdown deterministically and re-fire forever (materials/hulls never come back
+    # as credits; the mark only ratchets up). Reconciling the mark at spend time keeps
+    # the watch measuring LOSSES: pure deployment can never cross frac × the new mark.
+    monkeypatch.setattr(W, "_state_path", lambda: tmp_path / "state.json")
+    W.save_state({"high_water": 2_400_000, "reset_date": "e"})
+    W.reconcile_deployment(1_400_000)          # cumulative gate spend down to 1M
+    st = W.load_state()
+    assert st["high_water"] == 1_000_000 and st["reset_date"] == "e"   # siblings kept
+    assert W.drawdown(1_000_000, st["high_water"], 0.5)[0] is False    # no false crash
+    # …while a real LOSS below the reconciled line still trips
+    assert W.drawdown(400_000, st["high_water"], 0.5)[0] is True
+
+
+def test_reconcile_deployment_without_a_mark_or_spend_is_a_noop(tmp_path, monkeypatch):
+    monkeypatch.setattr(W, "_state_path", lambda: tmp_path / "state.json")
+    W.reconcile_deployment(500_000)            # no mark yet — nothing to reconcile
+    assert "high_water" not in W.load_state()
+    W.save_state({"high_water": 100_000})
+    W.reconcile_deployment(0)                  # zero/negative spend never moves the mark
+    W.reconcile_deployment(-5)
+    assert W.load_state()["high_water"] == 100_000
+    W.reconcile_deployment(9_999_999)          # over-spend floors at 0 (ratchet self-heals)
+    assert W.load_state()["high_water"] == 0

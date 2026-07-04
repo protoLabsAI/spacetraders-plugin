@@ -1027,6 +1027,12 @@ async def _buy_ship_at_yard(ships: list, system: str, ship_type: str, *,
         E.emit("ship_purchased", {"ship": r["ship"]["symbol"], "type": ship_type, "yard": yard})
         from . import watches as _W
         _W.stamp_deployment()   # st-idle-capital's ground truth: capital was deployed
+        # A hull purchase is deliberate deployment too: step the st-drawdown high-water
+        # mark down by the price (the API receipt when present, the conservative book
+        # estimate otherwise) so buying the fleet the ladder exists FOR never reads as
+        # a treasury crash.
+        _W.reconcile_deployment(int(((r.get("transaction") or {}).get("totalPrice") or 0)
+                                    or _SHIP_COST.get(ship_type, 0)))
         return True
     except C.SpaceTradersError as e:
         if log:
@@ -1104,7 +1110,8 @@ async def _maybe_reinvest(ships: list, system: str, *, log=None) -> None:
 
 async def _gate_under_construction(system: str) -> str | None:
     """The system's under-construction JUMP_GATE waypoint, or None. One cheap filtered
-    waypoint call — checked only after the treasury clears gate_buffer."""
+    waypoint call — made once per dispatch (the carrier check below must run even when
+    the treasury is under gate_buffer, or leftover materials get handed to a trade loop)."""
     try:
         wps = await C.call("GET", f"/systems/{system}/waypoints",
                            params={"type": "JUMP_GATE", "limit": 20})
@@ -1115,13 +1122,88 @@ async def _gate_under_construction(system: str) -> str | None:
 
 
 def _gate_ship(traders: list, gate_wp: str | None, credits: int, gate_buffer) -> str | None:
-    """The ONE hauler this window's gate rung may use — the LAST trader, never the
-    contract lead (traders[0]), and only when a spare exists (≥2 traders). None ⇒ no
-    gate run this window. The one-hauler cap is the starvation guard: contracts and
-    every other route run exactly as before. Pure — host-free testable."""
+    """The ONE hauler this window's gate rung may use — the last spare trader whose hold
+    isn't FULL, never the contract lead (traders[0]), and only when a spare exists (≥2
+    traders). None ⇒ no gate run this window. The one-hauler cap is the starvation guard:
+    contracts and every other route run exactly as before. A full hold is skipped because
+    it's trade cargo the sell-guard is holding for its own buyer — gate shopping couldn't
+    load a unit, and the ship's plan route is what sells the hold. Pure — host-free
+    testable."""
     if not gate_wp or credits < (gate_buffer or 0) or len(traders) < 2:
         return None
-    return traders[-1].get("symbol")
+    for s in reversed(traders[1:]):
+        cargo = s.get("cargo") or {}
+        cap, units = int(cargo.get("capacity") or 0), int(cargo.get("units") or 0)
+        if cap and units >= cap:
+            continue
+        return s.get("symbol")
+    return None
+
+
+# The gate's still-missing material LIST from the last successful site read — the
+# carrier check's fallback when a construction GET transiently fails: a build's
+# material list is static even though the amounts move, so a stale set can only keep
+# the no-dump invariant alive across a flaky read, never draft the wrong hauler for
+# goods a gate was never built from.
+_GATE_GOODS_SEEN: set = set()
+
+
+async def _gate_carrier(spares: list, system: str, gate_wp: str) -> str | None:
+    """The spare hauler already HOLDING one of the gate's still-missing materials — it
+    gets gate duty THIS window regardless of the treasury (carrier-first dispatch).
+
+    job_gate_supply delivers held materials before its budget gate, but that guarantee
+    only fires if the loaded ship actually RE-ENTERS gate duty. Two live shapes defeated
+    the old credits>=gate_buffer arm gate: a shopping run that starts near the buffer
+    necessarily ENDS below it (so the next window handed the loaded hauler to a trade
+    loop whose _dump_except sold the paid-for materials at the buy market's bid, or
+    jettisoned them), and a same-window reinvest buy shifting traders[-1] onto the new
+    hull did the same even with credits above the buffer. Costs one construction GET,
+    and only when a spare actually has cargo aboard."""
+    holders = [s for s in spares
+               if any(int(i.get("units") or 0) > 0
+                      for i in (s.get("cargo") or {}).get("inventory") or [])]
+    if not holders:
+        return None
+    from .exploration import construction_gaps
+    try:
+        site = await C.call("GET", f"/systems/{system}/waypoints/{gate_wp}/construction")
+        gap_goods = {g["good"] for g in construction_gaps(site if isinstance(site, dict) else {})}
+        _GATE_GOODS_SEEN.clear()
+        _GATE_GOODS_SEEN.update(gap_goods)
+    except C.SpaceTradersError:
+        gap_goods = set(_GATE_GOODS_SEEN)   # a stale list beats dumping paid-for cargo
+    for s in holders:
+        if any(i.get("symbol") in gap_goods and int(i.get("units") or 0) > 0
+               for i in (s.get("cargo") or {}).get("inventory") or []):
+            return s.get("symbol")
+    return None
+
+
+async def _gate_dispatch(traders: list, system: str | None) -> tuple[str | None, str | None]:
+    """Pick THIS window's gate-duty hauler: ``(ship, gate_wp)``, or ``(None, gate_wp/None)``.
+
+    Two rules the window-open credits snapshot can't serve:
+
+      * carrier-first — a spare already holding gate materials is drafted regardless of
+        the treasury (``_gate_carrier``): the leftover-first delivery inside
+        job_gate_supply is the no-dump guarantee, and it only runs if the loaded ship
+        re-enters gate duty;
+      * live credits — autopilot's ``start_credits`` goes stale the moment
+        ``_maybe_reinvest`` buys a hull (the ships list is refreshed one line later; the
+        treasury never was). Arming on the stale number drafted a hauler whose
+        job_gate_supply budget (from LIVE credits) was 0 — it exited on its first round
+        and idled the whole window while its plan route went unrun.
+    """
+    if not system or len(traders) < 2:
+        return None, None
+    gate_wp = await _gate_under_construction(system)
+    if not gate_wp:
+        return None, None
+    carrier = await _gate_carrier(traders[1:], system, gate_wp)
+    if carrier:
+        return carrier, gate_wp
+    return _gate_ship(traders, gate_wp, await _credits(), KNOBS.get("gate_buffer")), gate_wp
 
 
 async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) -> str:
@@ -1130,22 +1212,34 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
     stops it. Every round re-reads the site (other agents supply it too) and re-budgets
     from LIVE credits (``gate_spend_budget`` — never below max(reserve_floor,
     buy_buffer/2), never more than max_spend_frac of the treasury). Materials a prior
-    (cut) window already bought are delivered FIRST — before the budget gate and before
-    any shopping leg could dump them. Sources resolve from the cached price map when it
-    knows a seller (a live ``_good_markets`` sweep only when it doesn't) and are
-    memoized per window — the sweep is the engine's burstiest call pattern, so a
-    per-round rescan would tax the whole fleet's rate budget. A missing good with no
-    in-system source is logged ONCE per window and skipped — never a wedge; when no gap
-    good has a source the job ends cleanly."""
+    (cut) window already bought are delivered FIRST — before the budget gate — and
+    non-gate cargo is NEVER dumped: a drafted hauler's trade tail (the sell-guard holds
+    unsold cargo across windows for its known buyer) rides along, shopping fills only
+    the free room, and a FULL hold hands the window back to the ship's route. Sources
+    resolve from the cached price map when it knows a seller, falling to the next
+    candidate when one shows no live price (a stale map row), and to ONE live
+    ``_good_markets`` sweep per good per window when the cache runs dry — the sweep is
+    the engine's burstiest call pattern, so a per-round rescan would tax the whole
+    fleet's rate budget. A missing good with no workable source is logged ONCE per
+    window (price-fail path included) and skipped — never a wedge; when no gap good has
+    a source the job ends cleanly. Every buy steps the st-drawdown high-water mark down
+    by the spend (``watches.reconcile_deployment``) — deliberate deployment must never
+    read as a treasury crash."""
     from . import prices as _P
     from .exploration import construction_gaps, gate_spend_budget, market_sources
     system = T._system_of(gate_wp)
     runs, delivered = 0, 0
-    no_source: set = set()   # goods proven/presumed unsourceable — logged once per window
-    sources: dict = {}       # good → seller list, resolved ONCE per window: listings are
-    #                          stable within a window (only PRICES drift, and the buy leg
-    #                          re-reads the live price anyway), so re-sweeping per round
-    #                          would just re-tax the shared rate budget for the same answer
+    no_source: set = set()   # goods with NO workable source this window — logged once each
+    sources: dict = {}       # good → REMAINING candidate sellers (cached map first, live
+    #                          sweep as fallback): listings are stable within a window
+    #                          (only PRICES drift, and the buy leg re-reads the live price
+    #                          anyway), so re-sweeping per round would just re-tax the
+    #                          shared rate budget for the same answer
+    tried: dict = {}         # good → sources whose LIVE price read failed (a stale map
+    #                          row: the good left the listings, or the GET 429-exhausted)
+    #                          — never revisited, never re-offered by the sweep fallback
+    swept: set = set()       # goods that already got their ONE live sweep this window
+    sweep_unproven: dict = {}  # good → error, when the sweep itself couldn't finish
     while _now() < deadline:
         try:
             site = await C.call("GET", f"/systems/{system}/waypoints/{gate_wp}/construction")
@@ -1156,10 +1250,12 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
             return (f"gate {gate_wp} needs nothing — construction complete "
                     f"({runs} run(s), {delivered} units)")
         # Leftover-first: a cut window / failed gate leg leaves BOUGHT materials in the
-        # hold. Deliver them before shopping — the source leg below would _dump_except
-        # them (selling paid-for construction goods back at a loss, or jettisoning
-        # them), and the budget gate must never strand cargo the treasury already
-        # funded: delivering costs nothing and frees the hauler either way.
+        # hold. Deliver them before the budget gate could hold them hostage — the
+        # treasury already funded this cargo, and delivering costs nothing and frees
+        # the hauler either way. (The dispatch side guarantees re-entry: _gate_carrier
+        # drafts a loaded spare regardless of the treasury, so this path actually runs
+        # after a cut window instead of the cargo landing in a trade loop's
+        # _dump_except.)
         s = await _ship(sym)
         gap_goods = {g["good"] for g in gaps}
         carry = next((it for it in s["cargo"]["inventory"]
@@ -1171,6 +1267,17 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
             gap = next(g["missing"] for g in gaps if g["good"] == carry["symbol"])
             good, held = carry["symbol"], min(carry["units"], gap)
         else:
+            room = s["cargo"]["capacity"] - s["cargo"]["units"]
+            if room <= 0:
+                # A drafted hauler can arrive with a FULL hold of trade cargo the
+                # sell-guard is holding for its own buyer (windows are deadline-cut
+                # mid-route by design). Gate shopping can't load a single unit, and
+                # dumping the hold at a source market is exactly the fire-sale /
+                # jettison the v2.4.x sell-guard exists to prevent — hand the window
+                # back instead; the plan kept the ship's route, so the next window
+                # sells the hold at its confirmed sink.
+                return (f"gate supply skipped — hold full of trade cargo held for its "
+                        f"buyer ({runs} run(s), {delivered} units)")
             budget = gate_spend_budget(await _credits(), KNOBS.get("reserve_floor") or 0,
                                        KNOBS.get("buy_buffer") or 0, KNOBS.get("max_spend_frac"),
                                        KNOBS.get("gate_buffer") or 0)
@@ -1179,31 +1286,41 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
                         f"({runs} run(s), {delivered} units delivered)")
             # First gap good an in-system market actually SELLS (st_find_market's buy
             # side — exports/exchange). The CACHED price map answers first (free — the
-            # probes' recorded market visits carry the export/exchange types); only a
-            # blind cache falls back to the live _good_markets sweep, and either answer
-            # is memoized for the window. An unproven sweep (incomplete pagination / a
-            # lost market GET) is treated like no source: skip THIS window, retry next
-            # — never buy blind.
+            # probes' recorded market visits carry the export/exchange types), and the
+            # live _good_markets sweep runs once per good per window when the cache is
+            # blind OR every cached seller failed its live price read (a stale row:
+            # record_market only upserts goods PRESENT in a new read, so a delisted
+            # good's row survives until age-out — writing the good off on it would
+            # stall gate supply for up to an hour with a FALSE 'no source' story). An
+            # unproven sweep (incomplete pagination / a lost market GET) skips THIS
+            # window and retries next — never buy blind.
             pick = None
             for g in gaps:
                 good = g["good"]
                 if good in no_source:
                     continue
                 if good not in sources:
-                    why = "no in-system market sells it"
-                    cached = market_sources(_P.price_map(system), good)
-                    if cached:
-                        sources[good] = cached
-                    else:
-                        try:
-                            sources[good], _ = await T._good_markets(system, good)
-                        except C.SpaceTradersError as e:
-                            sources[good], why = [], f"source scan unproven ({e})"
+                    sources[good] = [w for w in market_sources(_P.price_map(system), good)
+                                     if w not in tried.get(good, ())]
+                if not sources[good] and good not in swept:
+                    swept.add(good)
+                    try:
+                        live, _ = await T._good_markets(system, good)
+                        sources[good] = [w for w in live if w not in tried.get(good, ())]
+                    except C.SpaceTradersError as e:
+                        sweep_unproven[good] = str(e)
                 if sources[good]:
                     pick = (good, g["missing"], sources[good][0])
                     break
                 no_source.add(good)
                 if log:
+                    if good in sweep_unproven:
+                        why = f"source scan unproven ({sweep_unproven[good]})"
+                    elif tried.get(good):
+                        why = ("no live price at any known source "
+                               f"({', '.join(sorted(tried[good]))})")
+                    else:
+                        why = "no in-system market sells it"
                     log(f"{sym}: gate needs {g['missing']}×{good} but {why} — "
                         f"skipping it this window")
             if pick is None:
@@ -1214,10 +1331,18 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
             if not await travel_to(sym, src, log=log):
                 return (f"gate supply stopped — couldn't reach source {src} "
                         f"({runs} run(s), {delivered} units)")
-            await _dump_except(sym, good, log=log)
             price, _ = await _good_price(src, good)
             if not price:
-                no_source.add(good)   # can't read a live price → don't buy blind; try another good
+                # No live price HERE — the good left this market's listings since the
+                # map row was recorded, or the read 429-exhausted (the live norm). The
+                # old code wrote the whole GOOD off as no-source on the first dead
+                # seller, silently: drop just THIS candidate, say so, and re-enter the
+                # round — the next candidate (or the one-per-window sweep above) gets
+                # its turn.
+                tried.setdefault(good, set()).add(src)
+                sources[good] = [w for w in sources[good] if w != src]
+                if log:
+                    log(f"{sym}: no live price for {good} at {src} — trying the next source")
                 continue
             s = await _ship(sym)
             room = s["cargo"]["capacity"] - s["cargo"]["units"]
@@ -1225,11 +1350,20 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
             if want <= 0:
                 return (f"gate supply holding — budget {budget:,} cr won't buy a unit of "
                         f"{good} @ {price} ({runs} run(s), {delivered} units)")
+            prior = await _held(sym, good)
             await _buy(sym, good, want, log=log)
             held = await _held(sym, good)
             if held == 0:
                 return (f"gate supply stopped — couldn't buy {good} at {src} "
                         f"({runs} run(s), {delivered} units)")
+            if held > prior:
+                # Deliberate deployment: step the st-drawdown high-water mark down by
+                # the spend at BUY time (not delivery — a failed gate leg must not
+                # leave the mark unreconciled), so spending the rung is licensed to do
+                # can never read as a treasury crash. Receipt-approximate: units × the
+                # live unit price just read.
+                from . import watches as _W
+                _W.reconcile_deployment((held - prior) * price)
         if not await travel_to(sym, gate_wp, log=log):
             return f"holding {held}×{good} but couldn't reach the gate {gate_wp}"
         try:
@@ -1488,18 +1622,17 @@ async def autopilot(minutes: float, *, log=None) -> dict:
             elif system and market_wps:
                 jobs[s["symbol"]] = _trade_loop(s["symbol"], deadline, system, market_wps, log=log)
     if traders:
-        # Gate-supply rung (v2.5): once the treasury clears gate_buffer AND the home
-        # system's jump gate is under construction, ONE spare hauler (never the contract
-        # lead — _gate_ship enforces both caps) hauls construction materials this window
-        # instead of its trade route. The plan KEEPS its route assignment (position
-        # hysteresis intact) — the ship just serves gate duty for the window, exactly
-        # like the mining fallback borrows a hull without rewriting the plan.
-        gate_ship = None
-        if system and len(traders) >= 2 and start_credits >= (KNOBS.get("gate_buffer") or 0):
-            gate_wp = await _gate_under_construction(system)
-            gate_ship = _gate_ship(traders, gate_wp, start_credits, KNOBS.get("gate_buffer"))
-            if gate_ship:
-                jobs[gate_ship] = job_gate_supply(gate_ship, gate_wp, deadline, log=log)
+        # Gate-supply rung (v2.5): once the home system's jump gate is under
+        # construction, ONE spare hauler (never the contract lead — _gate_ship enforces
+        # both caps) hauls construction materials this window instead of its trade
+        # route. Dispatch is carrier-first and armed from LIVE credits (_gate_dispatch
+        # — the window-open snapshot goes stale the moment reinvest buys). The plan
+        # KEEPS the ship's route assignment (position hysteresis intact) — the ship
+        # just serves gate duty for the window, exactly like the mining fallback
+        # borrows a hull without rewriting the plan.
+        gate_ship, gate_wp = await _gate_dispatch(traders, system)
+        if gate_ship:
+            jobs[gate_ship] = job_gate_supply(gate_ship, gate_wp, deadline, log=log)
         lead = traders[0]["symbol"]
         la = _pa.get(lead) or {}
         if la.get("role") == "trade":

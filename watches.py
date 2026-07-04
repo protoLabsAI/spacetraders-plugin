@@ -7,6 +7,8 @@ in the durable Activity thread — the reflex arc is: poll → trip → wake the
 
 * ``st-reset``             — the universe wiped (GET / reset date changed) → recovery playbook
 * ``st-drawdown``          — credits under ``frac`` × the persisted high-water mark → diagnose
+  (deployment-reconciled: a deliberate spend — hull bought, gate materials funded —
+  steps the mark down via ``reconcile_deployment``, so only LOSSES trip it)
 * ``st-contract-deadline`` — an accepted contract is running out of runway → reprioritize
 * ``st-flatline``          — net worth unchanged for ``stall_after`` checks → diagnose
   (this one never *meets*; it leans on the watch system's stall detector — evidence
@@ -217,6 +219,28 @@ def idle_floor(base: int, gate_building: bool, gate_buffer: int) -> int:
     floor tuned ABOVE gate_buffer keeps ruling (max, not replace) — the operator's
     stricter dial always wins. Pure — host-free testable."""
     return max(int(base), int(gate_buffer)) if gate_building else int(base)
+
+
+def reconcile_deployment(spent: int) -> None:
+    """Deliberate capital deployment (a hull bought, gate materials funded) converts
+    credits into ASSETS — step the persisted st-drawdown high-water mark DOWN by the
+    spend, so the watch keeps measuring LOSSES (the June 172k→36k crash shape) instead
+    of firing on spending the engine did on purpose. Without this the gate rung trips
+    it deterministically: the rung is licensed to spend down to gate_buffer (1M) while
+    a live ~2.4M mark puts the trip line at 1.2M — and since materials and hulls never
+    come back as credits and the mark only ratchets up, the alarm would re-fire on
+    every window_closed re-arm, forever. The mark still ratchets UP from live credits
+    on the next poll (``drawdown``), so an over-correction self-heals; no mark yet
+    means nothing to reconcile (a fresh agent's first buys can't be 'down' from
+    anything)."""
+    if int(spent) <= 0:
+        return
+    st = load_state()
+    hw = st.get("high_water")
+    if hw is None:
+        return
+    st["high_water"] = max(0, int(hw) - int(spent))
+    save_state(st)
 
 
 def stamp_deployment(now: float | None = None) -> None:
