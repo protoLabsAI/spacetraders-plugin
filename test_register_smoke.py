@@ -108,9 +108,10 @@ def _fake_call(responses: dict):
 
 def test_drawdown_verifier_measures_liquid_treasury(pkg, reg, tmp_path, monkeypatch):
     # Drives the REGISTERED verifier (the v2.4.2 glue-bug rule — the pure treasury math
-    # is tested in test_watches, but the wiring that fetches ships + prices and feeds
-    # treasury_worth into drawdown ships only if THIS end-to-end case holds). The metric
-    # is credits + cargo-at-realizable-sell-value, hulls excluded.
+    # is tested in test_watches, but the wiring that PAGES the whole fleet, reads each
+    # ship's own-system price map and feeds cargo_value into drawdown ships only if THIS
+    # end-to-end case holds). The metric is credits + cargo-at-realizable-sell-value,
+    # hulls excluded.
     import importlib
 
     watches = importlib.import_module(f"{pkg.__name__}.watches")
@@ -120,26 +121,39 @@ def test_drawdown_verifier_measures_liquid_treasury(pkg, reg, tmp_path, monkeypa
     verify = reg.verifiers["spacetraders:drawdown"]
     spec = {"args": {"frac": 0.5}}
 
-    # Seeded system price map (host-free sqlite read in prod): FABRICS has an in-system
-    # buyer at 640; ASSAULT_RIFLES has none (values at 0 — unsellable). The lambda also
-    # captures the max_age the verifier asks for — see the durable-window assertion below.
+    # Seeded per-system price map (host-free sqlite read in prod): FABRICS has an
+    # in-system buyer at 640 (no reported tradeVolume ⇒ unbounded depth); ASSAULT_RIFLES
+    # has none (values at 0 — unsellable). The lambda captures BOTH the system it's asked
+    # for (per-ship pricing) and the max_age (the durable-window assertion below).
     pm_calls = []
 
     def fake_price_map(system, max_age=3600.0):
-        pm_calls.append(max_age)
-        return [{"waypointSymbol": "X1-AB-A1",
+        pm_calls.append((system, max_age))
+        return [{"waypointSymbol": f"{system}-A1",
                  "tradeGoods": [{"symbol": "FABRICS", "sellPrice": 640}]}]
 
     monkeypatch.setattr(prices, "price_map", fake_price_map)
 
-    def fleet(credits, inventory):
-        return {"GET /my/agent": {"credits": credits},
-                "GET /my/ships": [{"nav": {"systemSymbol": "X1-AB"},
-                                   "frame": {"symbol": "FRAME_HEAVY_FREIGHTER"},  # 1M hull, uncounted
-                                   "cargo": {"inventory": inventory}}]}
+    def _ship(inventory, system="X1-AB"):
+        return {"nav": {"systemSymbol": system},
+                "frame": {"symbol": "FRAME_HEAVY_FREIGHTER"},   # 1M hull, uncounted
+                "cargo": {"inventory": inventory}}
+
+    def make_call(credits, ships):
+        # Pages /my/ships the way the live API does (a page caps at 20) so the verifier's
+        # pagination loop is actually exercised — a one-page fake would hide the truncation.
+        async def call(method, path, **kw):
+            if path == "/my/agent":
+                return {"credits": credits}
+            if path == "/my/ships":
+                params = kw.get("params") or {}
+                page, limit = params.get("page", 1), params.get("limit", 20)
+                return ships[(page - 1) * limit:(page - 1) * limit + limit]
+            raise AssertionError(f"unexpected call {method} {path}")
+        return call
 
     # 1) Peak: 604k credits, empty holds → sets the high-water mark, no trip.
-    monkeypatch.setattr(client, "call", _fake_call(fleet(604_000, [])))
+    monkeypatch.setattr(client, "call", make_call(604_000, [_ship([])]))
     res = asyncio.run(verify(spec, None))
     assert res.met is False
     assert watches.load_state()["high_water"] == 604_000
@@ -148,7 +162,8 @@ def test_drawdown_verifier_measures_liquid_treasury(pkg, reg, tmp_path, monkeypa
     # capital is now in-flight CARGO (haulers bought inventory; the engine was down so
     # sell legs couldn't run). Raw credits (23k < 302k trip line) would fire — liquid
     # treasury (23k + 900×640 = 599k, ≈ the stable mark) does NOT.
-    monkeypatch.setattr(client, "call", _fake_call(fleet(23_000, [{"symbol": "FABRICS", "units": 900}])))
+    monkeypatch.setattr(client, "call",
+                        make_call(23_000, [_ship([{"symbol": "FABRICS", "units": 900}])]))
     res = asyncio.run(verify(spec, None))
     assert res.met is False                          # working-capital cycle is treasury-neutral
     assert "cargo 576,000" in res.reason and "treasury 599,000" in res.reason
@@ -158,20 +173,29 @@ def test_drawdown_verifier_measures_liquid_treasury(pkg, reg, tmp_path, monkeypa
     # falls to ~credits, crosses frac 0.5, TRIPS. A hull-counting metric would hide this
     # (2.6M→2.4M, never crossing) — the false-negative the design exists to prevent.
     monkeypatch.setattr(client, "call",
-                        _fake_call(fleet(30_000, [{"symbol": "ASSAULT_RIFLES", "units": 200}])))
+                        make_call(30_000, [_ship([{"symbol": "ASSAULT_RIFLES", "units": 200}])]))
     res = asyncio.run(verify(spec, None))
     assert res.met is True and "treasury 30,000" in res.reason
 
     # 4) …and the same crash with EMPTY holds still trips (the classic 172k→36k shape).
-    monkeypatch.setattr(client, "call", _fake_call(fleet(30_000, [])))
+    monkeypatch.setattr(client, "call", make_call(30_000, [_ship([])]))
     assert asyncio.run(verify(spec, None)).met is True
+
+    # 5) BLOCKER-2 regression: a 24-ship fleet whose working capital lives on ships 21-24
+    # (each holding 100×FABRICS = 64k, 256k total in-flight). A single limit-20 GET would
+    # DROP those four ships → treasury undercounts by 256k → false trip. Paging the whole
+    # fleet counts them: 30k credits + 24×100×640 = 1.566M ≫ the 604k mark's 302k line.
+    big = [_ship([{"symbol": "FABRICS", "units": 100}]) for _ in range(24)]
+    monkeypatch.setattr(client, "call", make_call(30_000, big))
+    res = asyncio.run(verify(spec, None))
+    assert res.met is False and "cargo 1,536,000" in res.reason   # all 24 counted, no trip
 
     # The cargo valuation uses a DURABLE window (≥1 day), not the trade finder's 1h
     # freshness cutoff. Regression guard: an engine outage (the incident) records no fresh
     # prices, so at the 1h default every good would age out mid-outage → cargo 0 →
     # treasury collapses to raw credits and re-fires the very false positive case (2)
     # proves it kills. The verifier must ask for the long window on every poll.
-    assert pm_calls and min(pm_calls) >= 86_400
+    assert pm_calls and min(age for _sys, age in pm_calls) >= 86_400
 
 
 def test_reset_verifier_baselines_then_trips_and_rolls_epoch(pkg, reg, tmp_path, monkeypatch):

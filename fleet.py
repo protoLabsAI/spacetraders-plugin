@@ -1651,9 +1651,10 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
     the engine's burstiest call pattern, so a per-round rescan would tax the whole
     fleet's rate budget. A missing good with no workable source is logged ONCE per
     window (price-fail path included) and skipped — never a wedge; when no gap good has
-    a source the job ends cleanly. Every buy steps the st-drawdown high-water mark down
-    by the spend (``watches.reconcile_deployment``) — deliberate deployment must never
-    read as a treasury crash.
+    a source the job ends cleanly. Every DELIVERY steps the st-drawdown high-water mark
+    down by the delivered cost basis (``watches.reconcile_deployment``, at consumption —
+    NOT at buy, which is treasury-neutral under the v2.8.0 credits+cargo metric) so a
+    licensed gate spend never reads as a treasury crash.
 
     PROVENANCE GUARD: only units the shopping leg STAMPED at buy time
     (``_stamp_gate_cargo``) are ever delivered — an unstamped gap-good tail is trade
@@ -1831,15 +1832,15 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
             total = await _held(sym, good)
             bought = total - prior
             if bought > 0:
-                # Deliberate deployment: step the st-drawdown high-water mark down by
-                # the spend at BUY time (not delivery — a failed gate leg must not
-                # leave the mark unreconciled), so spending the rung is licensed to do
-                # can never read as a treasury crash. Receipt-approximate: units × the
-                # live unit price just read. The stamp is the same-moment provenance:
-                # only these units may ever be delivered — a pre-existing same-symbol
-                # tail is trade capital and stays aboard for its route.
-                from . import watches as _W
-                _W.reconcile_deployment(bought * price)
+                # Stamp provenance the moment the buy lands (a cut window / failed gate
+                # leg is exactly when it matters): only these units may ever be
+                # delivered — a pre-existing same-symbol tail is trade capital and stays
+                # aboard for its route. The st-drawdown mark is NOT reconciled here: a
+                # material buy is treasury-NEUTRAL under the v2.8.0 credits+cargo metric
+                # (credits → cargo the metric still counts at sell value), so stepping
+                # the mark down at buy would be erased or mis-stacked by drawdown()'s
+                # ratchet. The mark steps down only when the gate CONSUMES the materials
+                # (delivery below), the one moment the treasury actually drops.
                 _stamp_gate_cargo(sym, good, bought)
             held = min(total, int(_stamped_gate_cargo(sym).get(good) or 0), missing)
             if held <= 0:
@@ -1860,6 +1861,19 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
         #                                        of the same good must not inherit it
         from . import watches as _W
         _W.stamp_deployment()   # st-idle-capital's other deploy path
+        # Reconcile the st-drawdown mark HERE, at consumption — not at buy. This is the
+        # one moment the treasury actually drops: the just-delivered materials leave the
+        # holds for good and construction returns no credits, so the credits+cargo metric
+        # falls by their value. Step the mark down by the delivered cost basis (units ×
+        # the cached map's purchase price — same map + best-effort/self-heal contract as
+        # the manual path tools.st_supply_construction; unknown good skips the step) so a
+        # licensed gate spend never reads as a crash. Covers the leftover/carry leg too:
+        # a prior window's stamped buy was NOT reconciled at buy, so its delivery
+        # reconciles exactly once, here.
+        unit_price = next((g.get("purchasePrice") for m in _P.price_map(system)
+                           for g in m.get("tradeGoods") or []
+                           if g.get("symbol") == good and g.get("purchasePrice")), 0)
+        _W.reconcile_deployment(int(held) * int(unit_price or 0))
         E.emit("construction_supplied",
                {"ship": sym, "good": good, "units": held, "site": gate_wp})
         DLOG.record("gate-supply", f"{sym}: delivered {held}×{good} to {gate_wp}")

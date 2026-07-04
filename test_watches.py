@@ -100,7 +100,7 @@ def test_unknown_frame_counts_conservatively():
     assert W.net_worth(0, [_ship("FRAME_FUTURE_HULL")]) == 25_000
 
 
-# ── liquid treasury (st-drawdown metric: credits + cargo at sell value, hulls excluded) ──
+# ── liquid treasury (st-drawdown metric: credits + cargo at DEPTH-BOUNDED sell value) ──
 
 def _hold(*items):
     # a ship with the given (symbol, units) cargo — hull frame given but must NOT count
@@ -108,69 +108,106 @@ def _hold(*items):
             "cargo": {"inventory": [{"symbol": s, "units": u} for s, u in items]}}
 
 
-def test_sell_index_takes_the_best_buyer_per_good():
-    # Best (max) sell price per good across the system — the value a hauler realizes at
-    # the best in-system sink, not wherever it happens to be parked.
-    pm = [
-        {"waypointSymbol": "A", "tradeGoods": [{"symbol": "FUEL", "sellPrice": 90},
-                                               {"symbol": "IRON", "sellPrice": 300}]},
-        {"waypointSymbol": "B", "tradeGoods": [{"symbol": "FUEL", "sellPrice": 110}]},
-    ]
-    assert W.sell_index(pm) == {"FUEL": 110, "IRON": 300}
+def _pm(*rows):
+    # price_map shape: (waypoint, [(symbol, sellPrice, tradeVolume), ...])
+    return [{"waypointSymbol": wp,
+             "tradeGoods": [{"symbol": s, "sellPrice": sp, "tradeVolume": tv}
+                            for s, sp, tv in goods]} for wp, goods in rows]
 
 
-def test_sell_index_good_with_no_buyer_is_absent_not_zero():
-    # A good no market buys is simply not in the index (→ 0 in cargo_value), never a
-    # phantom 0-price key; an empty/malformed map is empty, not an error.
-    idx = W.sell_index([{"waypointSymbol": "A",
-                         "tradeGoods": [{"symbol": "FUEL", "sellPrice": 100}]}])
-    assert idx == {"FUEL": 100} and "ASSAULT_RIFLES" not in idx
-    assert W.sell_index([]) == {} and W.sell_index([{"tradeGoods": None}]) == {}
+def test_market_depth_lists_buyers_best_price_first():
+    # Every observed buyer is kept (not collapsed to the max), sorted best-price first,
+    # each with its per-transaction tradeVolume — the raw material cargo_value liquidates.
+    depth = W.market_depth(_pm(("A", [("FUEL", 90, 40), ("IRON", 300, 10)]),
+                               ("B", [("FUEL", 110, 20)])))
+    assert depth["FUEL"] == [(110, 20), (90, 40)]      # B (110) before A (90)
+    assert depth["IRON"] == [(300, 10)]
 
 
-def test_cargo_value_sums_units_times_best_sell():
+def test_market_depth_absent_good_and_unknown_volume():
+    # A good no market buys is simply absent (→ 0 in cargo_value), never a phantom key;
+    # a missing tradeVolume is carried as None (= unbounded depth, we don't invent a cap).
+    depth = W.market_depth([{"waypointSymbol": "A",
+                             "tradeGoods": [{"symbol": "FUEL", "sellPrice": 100}]}])
+    assert depth == {"FUEL": [(100, None)]} and "ASSAULT_RIFLES" not in depth
+    assert W.market_depth([]) == {} and W.market_depth([{"tradeGoods": None}]) == {}
+
+
+def test_cargo_value_aggregates_units_across_ships_then_liquidates():
+    # Units of a good are pooled across the whole fleet and filled into buyers best-first:
+    # 15 FUEL total → 20-vol buyer at 110 takes all 15; 3 IRON at 300.
     ships = [_hold(("FUEL", 10), ("IRON", 3)), _hold(("FUEL", 5))]
-    assert W.cargo_value(ships, {"FUEL": 100, "IRON": 300}) == 15 * 100 + 3 * 300
+    depth = W.market_depth(_pm(("A", [("FUEL", 110, 20), ("IRON", 300, 10)])))
+    assert W.cargo_value(ships, depth) == 15 * 110 + 3 * 300
+
+
+def test_cargo_value_walks_the_book_when_the_position_exceeds_one_buyer():
+    # 100 FUEL, best buyer 500@vol60 then 400@vol60 → 60×500 + 40×400 (not 100×500).
+    depth = W.market_depth(_pm(("A", [("FUEL", 500, 60)]), ("B", [("FUEL", 400, 60)])))
+    assert W.cargo_value([_hold(("FUEL", 100))], depth) == 60 * 500 + 40 * 400
+
+
+def test_cargo_value_thin_market_spike_does_not_inflate_a_bulk_position():
+    # Blocker 5: 2000 units, the only buyer is a scarce 800@vol20 spike. Plain
+    # units×best would book 1.6M; depth-aware clears 20 at 800 and the 1980-unit overflow
+    # at 0 (no buyer left) → the position reads as the ~16k it can actually realize, so a
+    # loss alarm is NOT soothed by a phantom cushion.
+    depth = W.market_depth(_pm(("A", [("ORE", 800, 20)])))
+    assert W.cargo_value([_hold(("ORE", 2000))], depth) == 20 * 800
+
+
+def test_cargo_value_within_depth_hold_is_fully_valued_no_false_positive():
+    # The no-regression guard: a healthy hold sized to the sink (sink_volume_mult=1.0 ⇒
+    # ≤ one buyer's tradeVolume) is valued IN FULL — depth-awareness must not clip normal
+    # trade capital and reintroduce the deployed-fleet false positive.
+    depth = W.market_depth(_pm(("A", [("FABRICS", 500, 60)])))
+    assert W.cargo_value([_hold(("FABRICS", 40))], depth) == 40 * 500
 
 
 def test_cargo_value_unsellable_or_unmapped_good_is_zero():
-    # The false-negative guard's core: a good with no live buyer values at 0, so a
-    # collapsed/stranded position reads as a treasury DROP, never a masked holding.
-    assert W.cargo_value([_hold(("ASSAULT_RIFLES", 200))], {"FUEL": 100}) == 0
+    # A good with no live buyer values at 0, so a collapsed/stranded position reads as a
+    # treasury DROP, never a masked holding.
+    depth = W.market_depth(_pm(("A", [("FUEL", 100, 40)])))
+    assert W.cargo_value([_hold(("ASSAULT_RIFLES", 200))], depth) == 0
 
 
 def test_cargo_value_handles_empty_and_missing_cargo():
-    assert W.cargo_value([{"cargo": {"inventory": []}}, {}], {"FUEL": 100}) == 0
-    assert W.cargo_value([], {"FUEL": 100}) == 0
+    depth = W.market_depth(_pm(("A", [("FUEL", 100, 40)])))
+    assert W.cargo_value([{"cargo": {"inventory": []}}, {}], depth) == 0
+    assert W.cargo_value([], depth) == 0
 
 
 def test_treasury_is_credits_plus_sellable_cargo_and_excludes_hulls():
     # The working-capital cycle is treasury-NEUTRAL: 23k credits + 400 units of FABRICS
-    # (bought with the credits that left) come back as cargo value at sell price. The
-    # 1M hull frame on the ship is DELIBERATELY not counted.
+    # (bought with the credits that left) come back as cargo value at sell price (the
+    # sink's 500-vol buyer clears all 400). The 1M hull frame is DELIBERATELY not counted.
     ships = [_hold(("FABRICS", 400))]
-    assert W.treasury_worth(23_000, ships, {"FABRICS": 500}) == 23_000 + 400 * 500
+    depth = W.market_depth(_pm(("A", [("FABRICS", 500, 500)])))
+    assert W.treasury_worth(23_000, ships, depth) == 23_000 + 400 * 500
     # net_worth (the flatline/goal consumer) DOES count that hull — the two metrics
     # diverge on purpose: a loss alarm tracks recoverable value, a growth goal rewards
     # fleet capability.
-    assert W.net_worth(23_000, ships) > W.treasury_worth(23_000, ships, {"FABRICS": 500})
+    assert W.net_worth(23_000, ships) > W.treasury_worth(23_000, ships, depth)
 
 
 def test_treasury_crash_still_trips_when_cargo_is_unsellable():
     # credits gone AND cargo unsellable → treasury falls to ~credits so the drawdown
     # ratio crosses frac 0.5 and TRIPS (contrast: hull-counting net_worth would hide it).
     ships = [_hold(("ASSAULT_RIFLES", 200))]
-    worth = W.treasury_worth(30_000, ships, {"FUEL": 100})
+    depth = W.market_depth(_pm(("A", [("FUEL", 100, 40)])))
+    worth = W.treasury_worth(30_000, ships, depth)
     assert worth == 30_000
     assert W.drawdown(worth, 604_000, 0.5)[0] is True
 
 
 def test_treasury_working_capital_cycle_does_not_trip():
     # The live false positive: the credits that swung out of the account are sitting as
-    # sellable cargo, so treasury ≈ the high-water mark → no trip.
-    ships = [_hold(("FABRICS", 900))]                      # 900 × 640 = 576k at sell
-    worth = W.treasury_worth(23_000, ships, {"FABRICS": 640})
-    assert W.drawdown(worth, 604_000, 0.5)[0] is False     # 599k vs a 302k trip line
+    # sellable cargo the buyer can absorb, so treasury ≈ the high-water mark → no trip.
+    ships = [_hold(("FABRICS", 900))]                          # 900 × 640, sink vol 900
+    depth = W.market_depth(_pm(("A", [("FABRICS", 640, 900)])))
+    worth = W.treasury_worth(23_000, ships, depth)
+    assert worth == 23_000 + 900 * 640                         # 599k
+    assert W.drawdown(worth, 604_000, 0.5)[0] is False         # 599k vs a 302k trip line
 
 
 def test_bucket_absorbs_jitter_but_registers_motion():

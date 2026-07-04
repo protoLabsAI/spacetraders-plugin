@@ -125,42 +125,66 @@ def register(registry) -> None:
         registry.register_goal_verifier("spacetraders:net_worth", _verify_net_worth)
 
         async def _verify_drawdown(spec, ctx):
-            # Met = the LIQUID TREASURY (credits + cargo at realizable sell value, hulls
-            # EXCLUDED) crashed below frac × the persisted high-water mark (the June
-            # incident's shape: 172k peak → 36k band). Cargo is valued so a deployed
-            # trade fleet's credits↔cargo working-capital cycle is treasury-neutral —
-            # raw credits false-fired at 23k vs a 604k mark while ~250k of the fleet's
-            # capital sat in in-flight cargo (sell legs pending). Hulls are excluded (no
-            # SpaceTraders resale ⇒ ~0 recoverable, and a big constant hull mass would
-            # desensitize the ratio and mask a real crash). The mark ratchets up inside
-            # the verifier — ground truth owns its own history until protoAgent #1632
-            # gives metrics a real home.
+            # Met = the LIQUID TREASURY (credits + cargo at its depth-bounded realizable
+            # sell value, hulls EXCLUDED) crashed below frac × the persisted high-water
+            # mark (the June incident's shape: 172k peak → 36k band). Cargo is valued so a
+            # deployed trade fleet's credits↔cargo working-capital cycle is treasury-
+            # neutral — raw credits false-fired at 23k vs a 604k mark while ~250k of the
+            # fleet's capital sat in in-flight cargo (sell legs pending). Hulls are
+            # excluded (no SpaceTraders resale ⇒ ~0 recoverable, and a big constant hull
+            # mass would desensitize the ratio and mask a real crash). The mark ratchets
+            # up inside the verifier — ground truth owns its own history until protoAgent
+            # #1632 gives metrics a real home.
             from graph.goals.types import VerifyResult
 
             from . import prices, watches
             from .client import call
             try:
                 credits = (await call("GET", "/my/agent")).get("credits", 0)
-                ships = await call("GET", "/my/ships", params={"limit": 20})
+                # PAGE THE WHOLE FLEET — a limit-20 GET truncates ships 21..N, and for a
+                # LOSS alarm that undercount is UNSAFE (asymmetric from net_worth, where a
+                # short read only makes a growth goal harder): a deployed fleet's working
+                # capital lives in IN-FLIGHT CARGO, and the fleet that grows past 20 ships
+                # is exactly the one whose dropped cargo would bias the treasury down and
+                # FALSE-TRIP. The API caps a page at 20; walk pages until a short/empty one.
+                ships: list = []
+                for page in range(1, 26):          # 25×20 = 500 ships, far past any fleet
+                    batch = await call("GET", "/my/ships", params={"limit": 20, "page": page})
+                    if not batch:
+                        break
+                    ships.extend(batch)
+                    if len(batch) < 20:
+                        break
             except Exception as e:  # noqa: BLE001
                 return VerifyResult(False, f"could not read agent/fleet: {e}", "")
-            # Cargo values off the system price map (host-free sqlite read, no API call).
-            # Valuation uses a DURABLE window (1 day, matching prices.prune's horizon), NOT
-            # the trade finder's 1-hour freshness cutoff — because the treasury alarm must
-            # stay calm through a multi-hour ENGINE OUTAGE, which is the exact incident:
+            # Cargo values off the system price map (host-free sqlite read, no API call),
+            # valued PER SHIP AGAINST ITS OWN SYSTEM — a multi-system fleet's cargo must
+            # not be priced against ship[0]'s map (→ 0 for anything elsewhere, a second
+            # undercount vector). Valuation uses a DURABLE window (1 day, matching
+            # prices.prune's horizon), NOT the trade finder's 1-hour cutoff — the treasury
+            # alarm must stay calm through a multi-hour ENGINE OUTAGE, the exact incident:
             # capital parked in in-flight cargo while the sell legs can't run. At the 1h
             # default a down engine records no fresh prices, so every good ages out
             # mid-outage → cargo → 0 → the treasury collapses to raw credits and re-fires
-            # the very false positive this metric exists to kill. A good with no buyer even
-            # in that day-long memory still values at 0 (a genuinely stranded/collapsed
-            # position reads as a drop); only a >1-day-cold DB degrades to credits-only, by
-            # which point st-engine-stopped has been screaming for ~23h. A first reading
-            # (empty map / fresh agent) just sets the mark, never trips. The system is read
-            # defensively (nav may be absent/None) to keep the verifier host-free-safe.
-            system = (ships[0].get("nav") or {}).get("systemSymbol") if ships else None
-            sell = watches.sell_index(prices.price_map(system, max_age=86_400.0)) if system else {}
-            cargo = watches.cargo_value(ships, sell)
-            worth = watches.treasury_worth(credits, ships, sell)
+            # the very false positive this metric exists to kill. Depth-awareness
+            # (watches.cargo_value) keeps this honest the other way: a bought-high position
+            # too large for the observed markets to absorb reads as its reduced realizable
+            # value, so it can still TRIP. RESIDUAL (documented, not a bug): during a TOTAL
+            # outage with no market visits at all, a crash in a good we still hold but never
+            # re-observe is unobservable — there is no data to value it against; that window
+            # is st-engine-stopped's job (screaming for ~23h by the time the row ages out).
+            # A first reading (empty map / fresh agent) just sets the mark, never trips.
+            by_system: dict = {}
+            for s in ships:
+                sysid = (s.get("nav") or {}).get("systemSymbol")
+                by_system.setdefault(sysid, []).append(s)
+            cargo = 0
+            for sysid, sys_ships in by_system.items():
+                if not sysid:
+                    continue          # can't price a ship with no system → cargo 0 (safe drop)
+                depth = watches.market_depth(prices.price_map(sysid, max_age=86_400.0))
+                cargo += watches.cargo_value(sys_ships, depth)
+            worth = int(credits) + cargo
             frac = float((spec.get("args") or {}).get("frac", 0.5))
             st = watches.load_state()
             tripped, hw = watches.drawdown(worth, st.get("high_water"), frac)

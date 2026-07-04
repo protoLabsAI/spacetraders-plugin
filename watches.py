@@ -185,46 +185,78 @@ def net_worth(credits: int, ships: list[dict]) -> int:
 # Deliberately NOT net_worth: a loss alarm must track RECOVERABLE value. Hulls have no
 # SpaceTraders resale market (recoverable ≈ 0) and a large near-constant hull mass would
 # desensitize a ratio alarm — the canonical 172k→36k crash would read as a few-percent
-# net_worth dip and never cross frac. So hulls are excluded and cargo is valued at the
-# best price a buyer in the system will actually pay.
+# net_worth dip and never cross frac. So hulls are excluded and cargo is valued at what a
+# buyer in the system would ACTUALLY pay — bounded by the market's DEPTH, not one spike.
 
-def sell_index(price_map: list[dict]) -> dict[str, int]:
-    """Best (max) recorded ``sellPrice`` per good across a system's ``prices.price_map``
-    rows — what a unit is worth if a hauler carried it to the best buyer in the system.
-    Input shape: ``[{waypointSymbol, tradeGoods:[{symbol, sellPrice, ...}]}, ...]``. A
-    good with NO buyer listing anywhere is simply ABSENT from the index (it values at 0
-    in ``cargo_value`` — unsellable inventory is not treasury), never a phantom key."""
-    best: dict[str, int] = {}
+def market_depth(price_map: list[dict]) -> dict[str, list[tuple[int, int | None]]]:
+    """Per good, the observed buyers in a system as ``[(sellPrice, tradeVolume), ...]``
+    sorted best-price first — everything ``cargo_value`` needs to value a position the
+    way it would actually LIQUIDATE (fill the best buyer up to its per-transaction
+    ``tradeVolume``, then step to the next). Input: ``prices.price_map`` rows
+    ``[{waypointSymbol, tradeGoods:[{symbol, sellPrice, tradeVolume, ...}]}, ...]``.
+
+    A good with NO buyer listing anywhere is simply ABSENT (it values at 0 in
+    ``cargo_value`` — unsellable inventory is not treasury), never a phantom key. A
+    ``tradeVolume`` the market didn't report is carried as ``None`` = unbounded depth
+    (we can't prove a cap, so we don't invent one). We keep MULTIPLE rows per good (one
+    per waypoint) rather than collapsing to the max, because a large position can't clear
+    at a single thin market's top-of-book price — the whole point of depth-awareness."""
+    by_good: dict[str, list[tuple[int, int | None]]] = {}
     for row in price_map or []:
         for g in row.get("tradeGoods") or []:
             sym, sp = g.get("symbol"), g.get("sellPrice")
             if not sym or sp is None:
                 continue
-            sp = int(sp)
-            if sym not in best or sp > best[sym]:
-                best[sym] = sp
-    return best
+            vol = g.get("tradeVolume")
+            by_good.setdefault(sym, []).append((int(sp), int(vol) if vol is not None else None))
+    for rows in by_good.values():
+        rows.sort(key=lambda r: r[0], reverse=True)
+    return by_good
 
 
-def cargo_value(ships: list[dict], sell: dict[str, int]) -> int:
-    """Realizable value of everything in the fleet's holds: units × the good's best
-    in-system sell price, summed over every ship's ``cargo.inventory``. An unknown or
-    unsellable good (no live buyer) values at 0 — so stranded/collapsed inventory reads
-    as a treasury DROP, never a masked position a loss alarm would be soothed by."""
-    total = 0
+def cargo_value(ships: list[dict], depth: dict[str, list[tuple[int, int | None]]]) -> int:
+    """Realizable value of the fleet's holds, valued into the observed market DEPTH.
+
+    Per good, aggregate the units held across ALL ships, then LIQUIDATE them into the
+    system's buyers best-price first — each buyer clears at most its ``tradeVolume`` at
+    its ``sellPrice`` before the price steps to the next buyer. Units beyond the total
+    observed depth value at 0: no buyer left to take them ⇒ not treasury (the same
+    doctrine as an unsellable good valuing at 0, extended from per-good to per-unit).
+
+    This is what makes the loss alarm honest about two over-valuations a plain
+    ``units × best_price`` misses: a THIN-market spike (2000 units can't all clear at a
+    single buyer's 20-unit-per-trade top price — the rest is worth far less or nothing)
+    and a BULK position parked larger than the system can absorb at posted prices (a
+    bought-high hoard reads as the reduced sum it can actually realize, so it can TRIP —
+    never a phantom cushion that soothes the alarm). A buyer whose ``tradeVolume`` is
+    unknown (``None``) absorbs the remainder at its price — we don't fabricate a cap."""
+    held: dict[str, int] = {}
     for s in ships or []:
         for item in (s.get("cargo") or {}).get("inventory") or []:
-            total += int(item.get("units") or 0) * int(sell.get(item.get("symbol"), 0))
+            sym = item.get("symbol")
+            if sym:
+                held[sym] = held.get(sym, 0) + int(item.get("units") or 0)
+    total = 0
+    for sym, units in held.items():
+        for price, vol in depth.get(sym, ()):  # already best-price first
+            if units <= 0:
+                break
+            take = units if vol is None else min(units, vol)
+            total += take * price
+            units -= take
+        # any units left over cleared no buyer → 0 (unsellable overflow, not treasury)
     return total
 
 
-def treasury_worth(credits: int, ships: list[dict], sell: dict[str, int]) -> int:
-    """The LIQUID treasury st-drawdown measures: credits + cargo at realizable sell
-    value, HULLS DELIBERATELY NOT COUNTED (see the section note). Valuing cargo at sell
-    price makes the credits↔cargo working-capital cycle treasury-neutral — killing the
-    deployed-fleet false positive — without blinding the alarm to a real bought-high/
-    sold-low or fuel/refit loss (those still drop credits with no offsetting cargo)."""
-    return int(credits) + cargo_value(ships, sell)
+def treasury_worth(credits: int, ships: list[dict],
+                   depth: dict[str, list[tuple[int, int | None]]]) -> int:
+    """The LIQUID treasury st-drawdown measures: credits + cargo at its depth-bounded
+    realizable sell value, HULLS DELIBERATELY NOT COUNTED (see the section note). Valuing
+    cargo near what a sale would realize makes the credits↔cargo working-capital cycle
+    treasury-neutral — killing the deployed-fleet false positive — without blinding the
+    alarm to a real bought-high/sold-low, an illiquid hoard, or a fuel/refit drain (those
+    drop the realizable treasury with no offsetting cargo value)."""
+    return int(credits) + cargo_value(ships, depth)
 
 
 def worth_bucket(worth: int, step: int = 2_000) -> str:
