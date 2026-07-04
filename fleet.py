@@ -851,19 +851,32 @@ async def _refresh_surveys(sym: str, asteroid: str, *, log=None) -> None:
     """Chart the rock when the cache holds no fresh survey (called once per fill cycle —
     a still-valid chart is never re-burned: the survey shares the extract cooldown, so a
     redundant one costs a mining swing). Best-effort: any failure logs and leaves plain
-    extraction untouched — a survey is an optimizer, never a gate."""
+    extraction untouched — a survey is an optimizer, never a gate.
+
+    The survey POST inherits the extract path's ONE cooldown-skew retry (v2.7.1): the
+    survey shares the mining cooldown, so the same seconds-wide clock skew that costs an
+    extract a swing 409s the survey too — and without the retry the chart almost never
+    lands (LIVE: the first survey-fed dig 409'd every attempt, mining plain forever). On
+    that 409 alone, wait the server-stated remainder and retry once; every other
+    rejection stays best-effort log-and-continue."""
     if _best_survey(asteroid) is not None:
         return
-    try:
-        await _wait_cooldown(sym)              # survey and extract share the one cooldown
-        d = await C.call("POST", f"/my/ships/{sym}/survey")
-        _ASTEROID_SURVEYS[asteroid] = list(d.get("surveys") or [])
-        if log:
-            log(f"{sym}: surveyed {asteroid} — {len(_ASTEROID_SURVEYS[asteroid])} site(s) "
-                f"charted for the diggers")
-    except C.SpaceTradersError as e:
-        if log:
-            log(f"{sym}: survey failed at {asteroid} ({e}) — mining plain this cycle")
+    for attempt in range(2):
+        try:
+            await _wait_cooldown(sym)          # survey and extract share the one cooldown
+            d = await C.call("POST", f"/my/ships/{sym}/survey")
+            _ASTEROID_SURVEYS[asteroid] = list(d.get("surveys") or [])
+            if log:
+                log(f"{sym}: surveyed {asteroid} — {len(_ASTEROID_SURVEYS[asteroid])} site(s) "
+                    f"charted for the diggers")
+            return
+        except C.SpaceTradersError as e:
+            if attempt == 0 and _is_cooldown_conflict(str(e)):
+                await asyncio.sleep(_conflict_wait_s(str(e)))   # server's clock is authoritative
+                continue
+            if log:
+                log(f"{sym}: survey failed at {asteroid} ({e}) — mining plain this cycle")
+            return
 
 
 async def _extract_once(sym: str, asteroid: str) -> str:
