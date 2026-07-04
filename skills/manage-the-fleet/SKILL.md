@@ -75,6 +75,8 @@ one** policy change, learn, stop.
    | crashes from over-buying a pricey good | lower `st_tune("max_spend_frac","0.3")` — commit less cash per trade |
    | off-track for the deadline, thin map | research with `st_docs` / `web_search`, then pick a doctrine with `st_strategy` |
    | a genuinely mis-cast hull (rare) | `st_assign(...)` — but this is a **manual exception**, not a per-tick reflex (see Guardrails) |
+   | credits piling up with the fleet at `max_ships` (st-idle-capital keeps tripping) | raise `st_tune("max_ships","10")` so the ladder can deploy again — or say why holding cash is right and leave it |
+   | the jump gate needs supplying faster (or gate spend feels too aggressive) | lower/raise `st_tune("gate_buffer",...)` — the engine's gate rung runs ONE hauler per window above it, floors respected; check progress with `st_construction` |
 
    Prefer `st_strategy` (a whole doctrine) over `st_tune` (one dial). Every change is logged and
    takes effect on the **next** window.
@@ -100,7 +102,7 @@ one** policy change, learn, stop.
 
 ## Tripwire responses (ops watches)
 
-The watch suite wakes you in the Activity thread when something needs the brain. Two ops
+The watch suite wakes you in the Activity thread when something needs the brain. Three ops
 tripwires guard failure shapes that once went unnoticed — respond to them like this:
 
 - **`st-engine-stopped`** — the engine sat stopped >30 min with a token configured (idle
@@ -108,6 +110,14 @@ tripwires guard failure shapes that once went unnoticed — respond to them like
   stop was intentional (an operator stop, a goal achieved), `st_autopilot_start` and note
   what took it down. If it *was* intentional, acknowledge and leave it — don't fight the
   operator.
+- **`st-idle-capital`** — credits sat above `idle_capital_floor` for the whole lookback with
+  *no* ship purchase and *no* construction delivery (the 2.4M incident: reinvest silently
+  wedged). Banking toward the gate never trips this — the floor rises to `gate_buffer`
+  while the gate is under construction — so a trip means capital sat above even that.
+  Diagnose from ground truth (`st_report` + the engine log): the `max_ships` cap
+  (raise it), a rung whose hull no in-system yard sells (the ladder logs "falling through" —
+  usually fine, the next rung buys), or gate supply stalled on a missing source. Deploy the
+  capital or state explicitly why holding cash is right — never just acknowledge.
 - **`st-api-errors`** — one endpoint keeps failing the same way (the client tallies every
   non-429 error by endpoint shape; the trip detail carries the last *concrete* request,
   query string included — that's where the bug usually hides). First rule out auth: a

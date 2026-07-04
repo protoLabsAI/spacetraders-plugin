@@ -234,9 +234,15 @@ def test_stopped_past_grace_trips_and_keeps_the_clock():
 
 def test_state_roundtrip_and_epoch_clear(tmp_path, monkeypatch):
     monkeypatch.setattr(W, "_state_path", lambda: tmp_path / "state.json")
-    W.save_state({"high_water": 172_000, "reset_date": "2026-06-27"})
-    assert W.load_state() == {"high_water": 172_000, "reset_date": "2026-06-27"}
-    W.clear_epoch_state()   # a wipe drops the mark but keeps the (new) epoch
+    W.save_state({"high_water": 172_000, "reset_date": "2026-06-27",
+                  "capital_over_floor_since": 1_000.0, "last_deployment": 2_000.0,
+                  "gate_wp_seen": "X1-FX92-I59", "gate_goods_seen": ["FAB_MATS"],
+                  "gate_cargo": {"H-2": {"FAB_MATS": 26}}})
+    W.clear_epoch_state()   # a wipe drops the treasury history but keeps the (new) epoch
+    # the capital clocks are epoch-scoped too (a dead epoch's rich treasury / stale ship
+    # buy must not color the new epoch's idle-capital story), and so are the gate
+    # sighting and the stamped gate cargo (a dead epoch's gate waypoint / provenance
+    # must never draft carriers post-wipe)
     assert W.load_state() == {"reset_date": "2026-06-27"}
 
 
@@ -313,3 +319,81 @@ def test_flatline_reflex_rate_limited_by_wall_clock():
     assert not due
     due, st2 = W.flatline_reflex_due(st, 1000.0 + 2701)
     assert due and st2["flatline_last_fired"] == 3701.0
+
+
+# ── v2.5: st-idle-capital (the 2.4M wedge: capital stopped moving, nothing tripped) ──
+
+def test_idle_capital_below_floor_clears_the_clock():
+    assert W.idle_capital(100_000, 625_000, 500.0, None, 1_000.0, 5_400.0) == (False, None)
+
+
+def test_idle_capital_first_over_floor_sighting_starts_clock_without_tripping():
+    assert W.idle_capital(2_400_000, 625_000, None, None, 1_000.0, 5_400.0) == (False, 1_000.0)
+
+
+def test_idle_capital_quiet_past_lookback_trips():
+    # The live shape: 2.4M credits over the floor for hours, no buy, no gate delivery.
+    met, since = W.idle_capital(2_400_000, 625_000, 1_000.0, None, 6_500.0, 5_400.0)
+    assert met is True and since == 1_000.0
+
+
+def test_idle_capital_exactly_at_lookback_is_still_inside_it():
+    # Strict > — the engine_stopped_too_long boundary convention.
+    assert W.idle_capital(2_400_000, 625_000, 1_000.0, None, 6_400.0, 5_400.0)[0] is False
+
+
+def test_idle_capital_deployment_inside_lookback_holds_the_trip():
+    # A ship bought (or gate supplied) 3.5k s ago proves money is moving — no trip.
+    assert W.idle_capital(2_400_000, 625_000, 1_000.0, 3_000.0, 6_500.0, 5_400.0)[0] is False
+    # A STALE deployment (older than the lookback) doesn't hold it off.
+    assert W.idle_capital(2_400_000, 625_000, 1_000.0, 1_000.0, 6_500.0, 5_400.0)[0] is True
+
+
+def test_idle_floor_rises_to_gate_buffer_while_the_gate_builds():
+    # Banking toward gate_buffer IS deployment in progress — the effective floor rises
+    # so normal saving never wakes the agent; done building, the base floor returns.
+    assert W.idle_floor(625_000, True, 1_000_000) == 1_000_000
+    assert W.idle_floor(625_000, False, 1_000_000) == 625_000
+    # an operator's STRICTER base floor keeps ruling (max, not replace)
+    assert W.idle_floor(1_500_000, True, 1_000_000) == 1_500_000
+
+
+def test_stamp_deployment_persists_ground_truth(tmp_path, monkeypatch):
+    monkeypatch.setattr(W, "_state_path", lambda: tmp_path / "state.json")
+    W.save_state({"high_water": 1})           # stamping must not clobber sibling state
+    W.stamp_deployment(1234.5)
+    assert W.load_state() == {"high_water": 1, "last_deployment": 1234.5}
+
+
+def test_idle_capital_spec_is_armed_with_the_suite():
+    spec = next(s for s in W.WATCH_SPECS if s["watch_id"] == "st-idle-capital")
+    assert spec["verifier"] == "spacetraders:idle_capital"
+    assert spec["verifier_args"]["lookback_s"] > 0
+
+
+def test_reconcile_deployment_steps_the_drawdown_mark_down_by_the_spend(tmp_path, monkeypatch):
+    # The live shape: high-water 2.4M puts the trip line at 1.2M while the gate rung is
+    # LICENSED to spend down to gate_buffer (1M) — deliberate deployment would trip
+    # st-drawdown deterministically and re-fire forever (materials/hulls never come back
+    # as credits; the mark only ratchets up). Reconciling the mark at spend time keeps
+    # the watch measuring LOSSES: pure deployment can never cross frac × the new mark.
+    monkeypatch.setattr(W, "_state_path", lambda: tmp_path / "state.json")
+    W.save_state({"high_water": 2_400_000, "reset_date": "e"})
+    W.reconcile_deployment(1_400_000)          # cumulative gate spend down to 1M
+    st = W.load_state()
+    assert st["high_water"] == 1_000_000 and st["reset_date"] == "e"   # siblings kept
+    assert W.drawdown(1_000_000, st["high_water"], 0.5)[0] is False    # no false crash
+    # …while a real LOSS below the reconciled line still trips
+    assert W.drawdown(400_000, st["high_water"], 0.5)[0] is True
+
+
+def test_reconcile_deployment_without_a_mark_or_spend_is_a_noop(tmp_path, monkeypatch):
+    monkeypatch.setattr(W, "_state_path", lambda: tmp_path / "state.json")
+    W.reconcile_deployment(500_000)            # no mark yet — nothing to reconcile
+    assert "high_water" not in W.load_state()
+    W.save_state({"high_water": 100_000})
+    W.reconcile_deployment(0)                  # zero/negative spend never moves the mark
+    W.reconcile_deployment(-5)
+    assert W.load_state()["high_water"] == 100_000
+    W.reconcile_deployment(9_999_999)          # over-spend floors at 0 (ratchet self-heals)
+    assert W.load_state()["high_water"] == 0

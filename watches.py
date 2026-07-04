@@ -1,12 +1,14 @@
 """Tripwire watches (ADR 0067) — the fleet's always-on reflexes.
 
-Seven concurrent WATCHes, each ground-truthed by a plugin verifier against the live
+Eight concurrent WATCHes, each ground-truthed by a plugin verifier against the live
 game (never the engine's own story — the strategist taught us self-reports confabulate,
 see docs/engine-rewrite.md). When one trips, its ``run_prompt`` fires as an agent turn
 in the durable Activity thread — the reflex arc is: poll → trip → wake the brain.
 
 * ``st-reset``             — the universe wiped (GET / reset date changed) → recovery playbook
 * ``st-drawdown``          — credits under ``frac`` × the persisted high-water mark → diagnose
+  (deployment-reconciled: a deliberate spend — hull bought, gate materials funded —
+  steps the mark down via ``reconcile_deployment``, so only LOSSES trip it)
 * ``st-contract-deadline`` — an accepted contract is running out of runway → reprioritize
 * ``st-flatline``          — net worth unchanged for ``stall_after`` checks → diagnose
   (this one never *meets*; it leans on the watch system's stall detector — evidence
@@ -17,6 +19,10 @@ in the durable Activity thread — the reflex arc is: poll → trip → wake the
   nothing"; this covers "not running at all" — the hour of 375k idle credits)
 * ``st-api-errors``        — one endpoint keeps failing the same way (client error
   tally) → diagnose a likely request-shape bug (the 157×422 traits=FUEL_STATION class)
+* ``st-idle-capital``      — credits sat over the idle floor for the whole lookback
+  with NO deployment (ship bought / gate supplied) → find why capital stopped moving
+  (the 2.4M incident: max_ships reached AND the reinvest ladder wedged on an unsold
+  hull type, so reinvestment silently bought nothing every window)
 
 Pure predicate helpers live here (host-free tests, like roles.py); the async verifier
 closures that wrap them with ``client.call`` + ``VerifyResult`` are registered in
@@ -78,10 +84,16 @@ def save_state(st: dict) -> None:
 
 
 def clear_epoch_state() -> None:
-    """A universe wipe invalidates the treasury history: drop the high-water mark but
-    KEEP the new reset epoch (the reset watch just learned it)."""
+    """A universe wipe invalidates the treasury history: drop the high-water mark AND
+    the capital-deployment clocks (over-floor since / last deployment — a dead epoch's
+    rich treasury or stale ship buy must not color the new epoch's idle-capital story)
+    AND the gate-sighting memory (a dead epoch's gate waypoint / material list /
+    stamped gate cargo must not draft carriers in the new universe) but KEEP the new
+    reset epoch (the reset watch just learned it)."""
     st = load_state()
-    st.pop("high_water", None)
+    for k in ("high_water", "capital_over_floor_since", "last_deployment",
+              "gate_wp_seen", "gate_goods_seen", "gate_cargo"):
+        st.pop(k, None)
     save_state(st)
 
 
@@ -180,6 +192,74 @@ def engine_stopped_too_long(running: bool, has_token: bool, stopped_since: float
     if stopped_since is None:
         return (False, now)
     return (now - stopped_since > min_stopped_s, stopped_since)
+
+
+def idle_capital(credits: int, floor: int, over_since: float | None,
+                 last_deployment: float | None, now: float,
+                 lookback_s: float) -> tuple[bool, float | None]:
+    """(met?, new_over_since). Met = credits sat ABOVE ``floor`` for the ENTIRE lookback
+    with NO capital deployment (a ship purchase or a construction delivery — the engine
+    stamps ``last_deployment`` on both) inside it. The over-floor clock starts at the
+    first above-floor sighting and clears the moment credits dip below the floor (the
+    ``engine_stopped_since`` idiom: the verifier persists it — ground truth owns its own
+    history). A deployment inside the lookback proves money is MOVING, so it holds the
+    trip off exactly like a dip does — the watch is about capital that stopped working,
+    not about being rich."""
+    if credits <= floor:
+        return (False, None)
+    if over_since is None:
+        return (False, now)
+    quiet_start = max(over_since, last_deployment or 0.0)
+    return (now - quiet_start > lookback_s, over_since)
+
+
+def idle_floor(base: int, gate_building: bool, gate_buffer: int) -> int:
+    """The EFFECTIVE st-idle-capital floor. While the home gate is under construction,
+    banking toward ``gate_buffer`` IS deployment in progress — the gate rung spends the
+    surplus the moment it clears the buffer — so the floor rises to gate_buffer and the
+    watch never nags the fleet for deliberately saving toward a goal the engine itself
+    executes. Gate done (or never building) ⇒ the base floor is back in force. A base
+    floor tuned ABOVE gate_buffer keeps ruling (max, not replace) — the operator's
+    stricter dial always wins. Pure — host-free testable."""
+    return max(int(base), int(gate_buffer)) if gate_building else int(base)
+
+
+def reconcile_deployment(spent: int) -> None:
+    """Deliberate capital deployment (a hull bought, gate materials funded) converts
+    credits into ASSETS — step the persisted st-drawdown high-water mark DOWN by the
+    spend, so the watch keeps measuring LOSSES (the June 172k→36k crash shape) instead
+    of firing on spending the engine did on purpose. Without this the gate rung trips
+    it deterministically: the rung is licensed to spend down to gate_buffer (1M) while
+    a live ~2.4M mark puts the trip line at 1.2M — and since materials and hulls never
+    come back as credits and the mark only ratchets up, the alarm would re-fire on
+    every window_closed re-arm, forever. The mark still ratchets UP from live credits
+    on the next poll (``drawdown``), so an over-correction self-heals; no mark yet
+    means nothing to reconcile (a fresh agent's first buys can't be 'down' from
+    anything)."""
+    if int(spent) <= 0:
+        return
+    st = load_state()
+    hw = st.get("high_water")
+    if hw is None:
+        return
+    st["high_water"] = max(0, int(hw) - int(spent))
+    save_state(st)
+
+
+def stamp_deployment(now: float | None = None) -> None:
+    """Record that capital was DEPLOYED (a hull bought, a gate delivery landed) — the
+    evidence st-idle-capital needs to stay quiet. Called from the engine's two deploy
+    paths (``fleet._buy_ship_at_yard`` success, ``fleet.job_gate_supply`` delivery)
+    AND the manual tools that do the same deed by hand (``st_buy_ship``,
+    ``st_supply_construction``) — the watch's own run_prompt tells the agent to buy a
+    ship or supply the gate, so a manual follow-through that left no stamp made the
+    watch re-trip with a factually false 'no deployment' detail on the next poll;
+    persistence failures are already swallowed by save_state (advisory state, never a
+    reason to fail a buy)."""
+    import time as _t
+    st = load_state()
+    st["last_deployment"] = float(now if now is not None else _t.time())
+    save_state(st)
 
 
 def best_margin_pct(routes: list[dict]) -> float:
@@ -353,6 +433,27 @@ WATCH_SPECS: list[dict] = [
             "weeks. Diagnose from the tally detail + the engine log (st_report), write a "
             "lesson (memory_ingest) quoting the exact request so the shape is never retried "
             "blind, and if it IS a plugin defect say so explicitly so the operator ships a fix."
+        ),
+    },
+    {
+        "watch_id": "st-idle-capital",
+        "condition": "capital is piling up idle — over the floor all lookback, nothing deployed",
+        "verifier": "spacetraders:idle_capital",
+        "verifier_args": {"lookback_s": 5400.0},
+        "interval_s": 900,
+        "run_prompt": (
+            "TRIPWIRE st-idle-capital: capital is piling up idle — credits sat above the "
+            "idle_capital_floor for the whole lookback with NO ship purchase and NO "
+            "construction delivery. Check st_report and the reinvest ladder state from "
+            "GROUND TRUTH: likely causes are the max_ships cap being reached (consider "
+            "st_tune max_ships), a wedged rung (a hull type no in-system yard sells — the "
+            "ladder logs 'falling through'), or gate supply stalled on a missing source "
+            "(the engine logs which good has no in-system seller). Note: banking toward "
+            "gate_buffer while the gate is building does NOT trip this — the floor rises "
+            "to gate_buffer during construction, so a trip means capital sat above even "
+            "that. Diagnose, then either "
+            "DEPLOY the capital (retune max_ships/gate_buffer, supply the gate) or say "
+            "explicitly why holding cash is right at this moment."
         ),
     },
 ]

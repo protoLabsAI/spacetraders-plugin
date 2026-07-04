@@ -1,11 +1,11 @@
 """register() smoke — the full contribution set, host-only (testkit).
 
 The pure suites prove the predicates; THIS proves the wiring: ``register(FakeRegistry)``
-must contribute every seam the manifest and docs/sdk-round2.md claim — eleven goal
+must contribute every seam the manifest and docs/sdk-round2.md claim — twelve goal
 verifiers, watch hooks, own-bus subscriptions, routers (dashboard + gated data + the
-test-connection route), crew subagents, and the toolset. Plus the two verifiers whose
-logic spans an API call + persisted state (drawdown, reset_detected), run end-to-end
-against a faked client.
+test-connection route), crew subagents, and the toolset. Plus the verifiers whose
+logic spans an API call + persisted state (drawdown, reset_detected, engine_stopped,
+idle_capital), run end-to-end against a faked client.
 
 Note: FakeRegistry keeps only surface NAMES — ``register_surface`` drops the
 start/stop callables (protoAgent#1729), so the fleet surface's lifecycle wiring is
@@ -29,6 +29,7 @@ EXPECTED_VERIFIERS = {
     "spacetraders:net_worth", "spacetraders:drawdown", "spacetraders:reset_detected",
     "spacetraders:contract_deadline", "spacetraders:opportunity",
     "spacetraders:charted_count", "spacetraders:api_errors", "spacetraders:engine_stopped",
+    "spacetraders:idle_capital",
 }
 
 
@@ -249,3 +250,103 @@ def test_opportunity_verifier_end_to_end_freshness(pkg, reg, tmp_path, monkeypat
     (tmp_path / "wstate.json").unlink()              # forget the last trip
     res = asyncio.run(verify(spec, None))            # now plan-assigned → not fresh
     assert res.met is False and "no unassigned route" in res.reason
+
+
+def test_idle_capital_verifier_end_to_end(pkg, reg, tmp_path, monkeypatch):
+    # Drives the REGISTERED verifier (the v2.4.2 lesson: glue bugs live between the pure
+    # predicate and the wiring): the quiet clock starts on the first over-floor sighting,
+    # trips after the lookback, resets when a deployment is stamped (the ladder / gate
+    # rung's ground truth), and clears when credits dip below the floor.
+    import importlib
+    import time as _time
+
+    watches = importlib.import_module(f"{pkg.__name__}.watches")
+    client = importlib.import_module(f"{pkg.__name__}.client")
+    monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "state.json")
+    verify = reg.verifiers["spacetraders:idle_capital"]
+    spec = {"args": {"lookback_s": 5400.0, "floor": 625_000}}
+
+    monkeypatch.setattr(client, "call", _fake_call({"GET /my/agent": {"credits": 2_400_000}}))
+    res = asyncio.run(verify(spec, None))            # absent state: clock starts, no trip
+    assert res.met is False
+    assert watches.load_state()["capital_over_floor_since"] > 0
+
+    watches.save_state({"capital_over_floor_since": _time.time() - 7_200})
+    res = asyncio.run(verify(spec, None))            # the 2.4M incident: hours idle
+    assert res.met is True and "no deployment" in res.reason
+
+    watches.stamp_deployment()                       # a buy/delivery lands → quiet again
+    res = asyncio.run(verify(spec, None))
+    assert res.met is False
+
+    monkeypatch.setattr(client, "call", _fake_call({"GET /my/agent": {"credits": 100_000}}))
+    res = asyncio.run(verify(spec, None))            # below the floor: clock cleared
+    assert res.met is False
+    assert "capital_over_floor_since" not in watches.load_state()
+
+
+def test_idle_capital_banking_toward_the_gate_stays_quiet(pkg, reg, tmp_path, monkeypatch):
+    # The deliberate-saving shape: the home gate is UNDER CONSTRUCTION and credits sit
+    # between idle_capital_floor and gate_buffer — that cash is queued for the gate
+    # rung (which spends it the moment it clears the buffer), so the effective floor
+    # rises to gate_buffer (watches.idle_floor) and the watch stays quiet EVEN with a
+    # stale over-floor clock. Above gate_buffer the exception ends: idle is idle.
+    import importlib
+    import time as _time
+
+    watches = importlib.import_module(f"{pkg.__name__}.watches")
+    client = importlib.import_module(f"{pkg.__name__}.client")
+    monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "state.json")
+    verify = reg.verifiers["spacetraders:idle_capital"]
+    spec = {"args": {"lookback_s": 5400.0, "floor": 625_000}}
+    building = {
+        "GET /my/agent": {"credits": 900_000},
+        "GET /my/ships": [{"nav": {"systemSymbol": "X1-TEST"}}],
+        "GET /systems/X1-TEST/waypoints": [
+            {"symbol": "X1-TEST-I59", "type": "JUMP_GATE", "isUnderConstruction": True}],
+    }
+    monkeypatch.setattr(client, "call", _fake_call(building))
+    watches.save_state({"capital_over_floor_since": _time.time() - 7_200})  # would trip at 625k
+    res = asyncio.run(verify(spec, None))
+    assert res.met is False and "banking" in res.reason
+    assert "capital_over_floor_since" not in watches.load_state()   # under the raised floor ⇒ clock clears
+
+    # Over gate_buffer the exception ENDS — 2.4M sitting idle trips even while the
+    # gate builds (that's gate supply stalled: exactly what needs waking).
+    monkeypatch.setattr(client, "call",
+                        _fake_call({**building, "GET /my/agent": {"credits": 2_400_000}}))
+    watches.save_state({"capital_over_floor_since": _time.time() - 7_200})
+    res = asyncio.run(verify(spec, None))
+    assert res.met is True
+
+    # An unreadable gate FAILS OPEN to the base floor (silence is the failure mode
+    # this tripwire exists to kill): waypoints unreadable → still trips at 900k.
+    monkeypatch.setattr(client, "call", _fake_call({
+        "GET /my/agent": {"credits": 900_000},
+        "GET /my/ships": [{"nav": {"systemSymbol": "X1-TEST"}}]}))
+    watches.save_state({"capital_over_floor_since": _time.time() - 7_200})
+    res = asyncio.run(verify(spec, None))
+    assert res.met is True
+
+    # ...but a transient API flake WITH a persisted gate sighting (the fleet's
+    # flake-proof re-entry memory, same state file) keeps the banking exception
+    # alive: the last CONFIRMED read saw the gate building, so 900k is still
+    # deliberate saving — one 429 burst must not page the agent about banked cash.
+    monkeypatch.setattr(client, "call", _fake_call({
+        "GET /my/agent": {"credits": 900_000},
+        "GET /my/ships": [{"nav": {"systemSymbol": "X1-TEST"}}],
+        "GET /systems/X1-TEST/waypoints": client.SpaceTradersError("429 storm")}))
+    watches.save_state({"capital_over_floor_since": _time.time() - 7_200,
+                        "gate_wp_seen": "X1-TEST-I59"})
+    res = asyncio.run(verify(spec, None))
+    assert res.met is False and "banking" in res.reason
+
+
+def test_capital_deployment_knobs_registered(pkg):
+    # Presence, not exact values — persisted local tunes may shadow the defaults, and
+    # that's the knob system working as designed.
+    import importlib
+
+    knobs = importlib.import_module(f"{pkg.__name__}.knobs")
+    vals = knobs.KNOBS.values()
+    assert "gate_buffer" in vals and "idle_capital_floor" in vals

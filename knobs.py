@@ -59,6 +59,13 @@ KNOBS = (
             help="struck-out contract windows (nothing fulfilled) before the lead is demoted to trade")
     .define("contract_cooldown", 4, lo=1,
             help="windows a demoted contract lead trades before it re-pins contract")
+    .define("gate_buffer", 1_000_000, lo=0,
+            help="the gate-supply rung arms above this treasury — surplus capital funds the "
+                 "jump-gate build (one hauler/window, floors respected); raise to hold more cash")
+    .define("idle_capital_floor", 625_000, lo=0,
+            help="st-idle-capital trips when credits sit above this for the whole lookback with "
+                 "no deployment (default: reserve_floor 25k + 600k — capital that SHOULD be "
+                 "working); rises to gate_buffer while the home gate is under construction")
     .define("strategist_cadence_min", 1440, lo=15,
             help="OODA tick cadence target (min) — daily by default; the strategist steers slowly")
     .define("lesson_every", 4, lo=0,
