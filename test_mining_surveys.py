@@ -61,7 +61,7 @@ class MiningGame:
     survey endpoint that hands out SURVEY, and an extract endpoint whose behaviour is
     scripted per test (yield / reject)."""
 
-    def __init__(self, client, *, mounts, cap=10, survey_extract_errors=()):
+    def __init__(self, client, *, mounts, cap=10, survey_extract_errors=(), survey_errors=()):
         self._err = client.SpaceTradersError
         self.mounts = mounts
         self.cap = cap
@@ -69,6 +69,7 @@ class MiningGame:
         self.survey_calls = 0
         self.extract_bodies: list = []       # json body of every direct extract POST
         self.survey_extract_errors = list(survey_extract_errors)
+        self.survey_errors = list(survey_errors)   # rejections scripted onto the SURVEY POST
 
     def ship(self):
         return {"symbol": SHIP,
@@ -87,6 +88,8 @@ class MiningGame:
             return {}
         if path == f"/my/ships/{SHIP}/survey":
             self.survey_calls += 1
+            if self.survey_errors:
+                raise self._err(self.survey_errors.pop(0))
             return {"surveys": [dict(SURVEY)], "cooldown": {"remainingSeconds": 1}}
         if path == f"/my/ships/{SHIP}/extract":
             self.extract_bodies.append(kw.get("json"))
@@ -170,6 +173,60 @@ def test_spent_survey_falls_back_to_plain_extract_in_the_same_swing(mods, monkey
     assert "1 mining run" in out                           # window completed regardless
     assert tool.calls == 2                                 # both swings landed plain
     assert game.extract_bodies == [{"survey": dict(SURVEY)}]   # the one rejected attempt
+
+
+def test_survey_cooldown_409_gets_one_retry_then_charts_the_rock(mods, monkeypatch):
+    # The survey shares the extract cooldown, so the same seconds-wide skew that 409s an
+    # extract 409s the survey (LIVE: the first survey-fed dig charted NEVER, mining plain
+    # forever). One retry after the server-stated wait lands the chart — inert feature → live.
+    fleet, client = mods
+    game = MiningGame(client, mounts=[LASER, SURVEYOR],
+                      survey_errors=["[4000] Ship action is still on cooldown for 2 second(s)."])
+    tool = FakeExtractTool(game)
+    run = _wire(fleet, monkeypatch, game, clock=(0.0, 1.0, 2.0, 100.0), tool=tool)
+
+    out = run()
+
+    assert "1 mining run" in out
+    assert game.survey_calls == 2                          # first 409'd, the retry charted
+    assert tool.calls == 0                                 # both swings survey-targeted
+    assert game.conflict_waits == [                        # waited the survey rejection's remainder
+        "[4000] Ship action is still on cooldown for 2 second(s).",
+    ]
+
+
+def test_survey_second_409_falls_back_to_plain_no_spin(mods, monkeypatch):
+    # A persistent survey 409 (both attempts) must not spin: one retry, then mine plain.
+    fleet, client = mods
+    game = MiningGame(client, mounts=[LASER, SURVEYOR], survey_errors=[
+        "[4000] Ship action is still on cooldown for 2 second(s).",
+        "[4000] Ship action is still on cooldown for 2 second(s).",
+    ])
+    tool = FakeExtractTool(game)
+    run = _wire(fleet, monkeypatch, game, clock=(0.0, 1.0, 2.0, 100.0), tool=tool)
+
+    out = run()
+
+    assert "1 mining run" in out                           # window completed regardless
+    assert game.survey_calls == 2                          # bounded: attempt + one retry, no more
+    assert tool.calls == 2                                 # both swings mined plain
+    assert len(game.conflict_waits) == 1                   # only the first 409 waited
+
+
+def test_survey_non_409_rejection_does_not_retry(mods, monkeypatch):
+    # A non-cooldown survey failure keeps the best-effort log-and-continue (no retry) —
+    # only the transient skew class earns the extra call.
+    fleet, client = mods
+    game = MiningGame(client, mounts=[LASER, SURVEYOR],
+                      survey_errors=["[4238] Ship survey could not be completed."])
+    tool = FakeExtractTool(game)
+    run = _wire(fleet, monkeypatch, game, clock=(0.0, 1.0, 2.0, 100.0), tool=tool)
+
+    out = run()
+
+    assert "1 mining run" in out
+    assert game.survey_calls == 1                          # no retry on a non-skew failure
+    assert tool.calls == 2 and game.conflict_waits == []   # mined plain, never parsed a wait
 
 
 def test_no_surveyor_mount_means_plain_extraction_exactly_as_before(mods, monkeypatch):
