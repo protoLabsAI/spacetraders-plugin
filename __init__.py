@@ -210,7 +210,7 @@ def register(registry) -> None:
             # already asked the agent to judge — the naive best-margin check re-tripped
             # every window on the fleet's own routes (an identical eval turn per window).
             from . import plan as _plan
-            pst = _plan.load_state()
+            pst = _plan.load()
             assigned = {_plan._route_key(a.get("route")) for a in (pst.get("ships") or {}).values()
                         if a.get("route")}
             assigned.add(_plan._route_key(pst.get("active")))

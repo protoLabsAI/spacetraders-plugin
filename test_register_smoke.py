@@ -211,3 +211,41 @@ def test_verifier_api_failure_is_a_readable_miss(reg, pkg, monkeypatch):
                         _fake_call({"GET /my/agent": RuntimeError("api down")}))
     res = asyncio.run(reg.verifiers["spacetraders:drawdown"]({"args": {}}, None))
     assert res.met is False and "api down" in res.reason
+
+
+def test_opportunity_verifier_end_to_end_freshness(pkg, reg, tmp_path, monkeypatch):
+    # Drives the REGISTERED verifier, not the pure helper — the v2.4.2 glue shipped an
+    # AttributeError (plan.load_state; the module's API is plan.load) that no pure test
+    # could catch, and a verifier that raises reads as "verifier error" forever.
+    import importlib
+
+    watches = importlib.import_module(f"{pkg.__name__}.watches")
+    plan = importlib.import_module(f"{pkg.__name__}.plan")
+    analysis = importlib.import_module(f"{pkg.__name__}.analysis")
+    prices = importlib.import_module(f"{pkg.__name__}.prices")
+    client = importlib.import_module(f"{pkg.__name__}.client")
+    monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "wstate.json")
+    monkeypatch.setattr(plan, "_state_path", lambda: tmp_path / "plan.json")
+
+    async def fake_call(method, path, **kw):
+        return [{"symbol": "S-1", "nav": {"systemSymbol": "X1-AB"}}]
+    monkeypatch.setattr(client, "call", fake_call)
+    fresh = {"good": "FUEL", "buy_at": "A", "sell_at": "B",
+             "buy_price": 100, "profit_per_unit": 80}
+    monkeypatch.setattr(prices, "price_map", lambda system: {})
+    monkeypatch.setattr(analysis, "rank_routes", lambda pm: [fresh])
+
+    verify = reg.verifiers["spacetraders:opportunity"]
+    spec = {"args": {"min_margin_pct": 15.0}}
+
+    res = asyncio.run(verify(spec, None))            # unassigned route → trips + records
+    assert res.met is True and "FUEL" in res.reason
+    assert watches.load_state()["opportunity_last_trip"]["key"] == ["FUEL", "A", "B"]
+
+    res = asyncio.run(verify(spec, None))            # same route, same margin → hysteresis
+    assert res.met is False and "already tripped" in res.reason
+
+    plan.save({"ships": {"H1": {"role": "trade", "route": fresh}}, "active": fresh})
+    (tmp_path / "wstate.json").unlink()              # forget the last trip
+    res = asyncio.run(verify(spec, None))            # now plan-assigned → not fresh
+    assert res.met is False and "no unassigned route" in res.reason
