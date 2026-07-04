@@ -351,7 +351,11 @@ def register(registry) -> None:
                     from . import fleet
                     ships = await call("GET", "/my/ships", params={"limit": 1})
                     system = ships[0]["nav"]["systemSymbol"] if ships else None
-                    gate_wp = await fleet._gate_under_construction(system) if system else None
+                    # (gate_wp, live) — the stale-sighting fallback is fine HERE too:
+                    # banking toward a gate the last confirmed read saw building is
+                    # still deliberate saving, and a finished gate clears the memory.
+                    gate_wp, _ = (await fleet._gate_under_construction(system)
+                                  if system else (None, False))
                     if gate_wp:
                         floor = watches.idle_floor(floor, True, KNOBS.get("gate_buffer") or 0)
                         banking = credits <= floor

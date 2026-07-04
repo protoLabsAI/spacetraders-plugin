@@ -87,9 +87,12 @@ def clear_epoch_state() -> None:
     """A universe wipe invalidates the treasury history: drop the high-water mark AND
     the capital-deployment clocks (over-floor since / last deployment — a dead epoch's
     rich treasury or stale ship buy must not color the new epoch's idle-capital story)
-    but KEEP the new reset epoch (the reset watch just learned it)."""
+    AND the gate-sighting memory (a dead epoch's gate waypoint / material list must
+    not draft carriers in the new universe) but KEEP the new reset epoch (the reset
+    watch just learned it)."""
     st = load_state()
-    for k in ("high_water", "capital_over_floor_since", "last_deployment"):
+    for k in ("high_water", "capital_over_floor_since", "last_deployment",
+              "gate_wp_seen", "gate_goods_seen"):
         st.pop(k, None)
     save_state(st)
 

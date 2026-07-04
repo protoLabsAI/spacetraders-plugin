@@ -328,6 +328,19 @@ def test_idle_capital_banking_toward_the_gate_stays_quiet(pkg, reg, tmp_path, mo
     res = asyncio.run(verify(spec, None))
     assert res.met is True
 
+    # ...but a transient API flake WITH a persisted gate sighting (the fleet's
+    # flake-proof re-entry memory, same state file) keeps the banking exception
+    # alive: the last CONFIRMED read saw the gate building, so 900k is still
+    # deliberate saving — one 429 burst must not page the agent about banked cash.
+    monkeypatch.setattr(client, "call", _fake_call({
+        "GET /my/agent": {"credits": 900_000},
+        "GET /my/ships": [{"nav": {"systemSymbol": "X1-TEST"}}],
+        "GET /systems/X1-TEST/waypoints": client.SpaceTradersError("429 storm")}))
+    watches.save_state({"capital_over_floor_since": _time.time() - 7_200,
+                        "gate_wp_seen": "X1-TEST-I59"})
+    res = asyncio.run(verify(spec, None))
+    assert res.met is False and "banking" in res.reason
+
 
 def test_capital_deployment_knobs_registered(pkg):
     # Presence, not exact values — persisted local tunes may shadow the defaults, and

@@ -168,7 +168,17 @@ Surplus credits are **deployed, not hoarded** — and a watch trips if they ever
   the treasury** (carrier-first dispatch) and are **delivered first**, and a drafted
   hauler's unsold **trade tail rides along** untouched (the v2.4.x sell-guard doctrine) —
   shopping fills only the free room, a full hold hands the window back to the ship's
-  route.
+  route. Two hardening rules keep those guarantees honest: **provenance** — a hauler's
+  *own plan-route good* is trade capital even when the gate lists it (gap goods are
+  ordinary market goods, so a FAB_MATS route can rank), so it is never drafted as a
+  carrier for it, never delivered by the carry leg, and never shopped on that hull (its
+  route sells the hold at its confirmed sink instead of donating it at zero revenue);
+  and **flake-proof re-entry** — the last confirmed gate sighting (waypoint + material
+  list) persists on disk (cleared on a universe reset or when the gate finishes), so one
+  exhausted-retry 429 on the gate scan — or a host restart plus a flaky read — can't
+  skip the carrier check and hand a loaded hauler to a trade loop that would fire-sell
+  the materials. A stale sighting only protects loaded cargo; it never arms new
+  spending.
 - **When it holds cash** (all deliberate): under the buffers, at `max_ships`, when no
   in-system yard sells *any* affordable rung, or when the gate needs only unsourceable
   goods. If that hold persists — credits above `idle_capital_floor` for the whole lookback
