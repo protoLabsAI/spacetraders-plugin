@@ -44,7 +44,8 @@ def _bump(prev_ships: dict, sym: str, role: str) -> int:
 
 
 def reconcile(prev: dict | None, partition: dict, ranked: list, *, route_strikes: int = 2,
-              contract_strikeouts: int = 2, contract_cooldown: int = 4) -> dict:
+              contract_strikeouts: int = 2, contract_cooldown: int = 4,
+              route_rotate_cycles: int = 4) -> dict:
     """Produce the next fleet plan from the previous one, the capability ``partition``
     (``roles.assign_roles`` output: probes / miners / siphoners / traders), and the freshly
     ``ranked`` routes — changing only what must change:
@@ -64,6 +65,16 @@ def reconcile(prev: dict | None, partition: dict, ranked: list, *, route_strikes
         if the route drops out, it's HELD for up to ``route_strikes`` windows (strike count)
         before being reassigned to the best unused fresh route — so a transient stale scan
         doesn't bounce a hauler off a good route (the anti-churn hysteresis);
+      * PROACTIVE ROTATION (v2.7): ``route_cycles`` counts the CONSECUTIVE still-profitable
+        windows a hauler has held one route; at ``route_rotate_cycles`` the plan prefers
+        swapping it onto the best unused fresh route — repeated deliveries walk a sink up
+        the supply tiers, so rotating BEFORE the margin collapses beats waiting for the
+        strike hysteresis to react after it has. The no-steal rules stay intact (never a
+        route another trader holds or carries in), and with no alternative the hauler
+        KEEPS its route — rotation must never idle a profitable ship. The vacated lane
+        RESTS for the rest of the window (no later trader may pick it up until the next
+        reconcile) — handing it straight to the next at-threshold hauler would make
+        rotation a reshuffle, not a breather. 0 disables;
       * probes STATION at the active route's buy/sell waypoints (the most-assigned route, else
         the top ranked), surplus probes scout;
       * miners / siphoners hold their capability role.
@@ -132,16 +143,43 @@ def reconcile(prev: dict | None, partition: dict, ranked: list, *, route_strikes
         pr = pa.get("route")
         pk = _route_key(pr)
         if pr and pk in by_key and pk not in used:
-            # still fresh + profitable → keep it, clear strikes
-            used.add(pk)
-            new[sym] = {"role": "trade", "route": by_key[pk], "station": None,
-                        "strikes": 0, "since": _bump(prev_ships, sym, "trade")}
+            # still fresh + profitable → normally keep it. route_cycles counts these
+            # consecutive profitable holds; at the rotation threshold PREFER the best
+            # unused fresh route (same no-steal rules as a fresh pick) so the sink gets
+            # a breather BEFORE saturation kills the margin. No alternative → keep.
+            cycles = pa.get("route_cycles", 0) + 1
+            alt = None
+            if route_rotate_cycles and cycles >= route_rotate_cycles:
+                alt = next((r for r in ranked
+                            if _route_key(r) not in used and _route_key(r) not in inbound
+                            and _route_key(r) != pk), None)
+            if alt is not None:
+                used.add(_route_key(alt))
+                # pk stays in ``inbound`` ON PURPOSE: the lane was vacated BECAUSE it's
+                # saturating, so no later trader may re-occupy it this same window (both
+                # the alt scan above and the fresh-pick branch below filter on inbound).
+                # Discarding it here handed the just-vacated lane straight to the next
+                # at-threshold hauler — fresh picks assigned together advance route_cycles
+                # in lockstep, so at every threshold window rotation degenerated into a
+                # fleet-wide reshuffle with zero rest for the saturated sink (the exact
+                # position churn this module exists to prevent). Next reconcile nobody
+                # carries it in, so it re-enters the pool after exactly one breather
+                # window — and the staggered pickup desyncs the counters as a bonus.
+                new[sym] = {"role": "trade", "route": alt, "station": None, "strikes": 0,
+                            "since": _bump(prev_ships, sym, "trade"), "route_cycles": 0}
+            else:
+                used.add(pk)
+                new[sym] = {"role": "trade", "route": by_key[pk], "station": None,
+                            "strikes": 0, "since": _bump(prev_ships, sym, "trade"),
+                            "route_cycles": cycles}
         elif pr and pk not in used and pa.get("strikes", 0) + 1 < route_strikes:
             # dropped out of the fresh ranking, but under the strike limit → HOLD one more
-            # window (don't thrash off a route on a single stale/saturated scan)
+            # window (don't thrash off a route on a single stale/saturated scan). Not a
+            # profitable hold, so the rotation counter restarts.
             used.add(pk)
             new[sym] = {"role": "trade", "route": pr, "station": None,
-                        "strikes": pa.get("strikes", 0) + 1, "since": _bump(prev_ships, sym, "trade")}
+                        "strikes": pa.get("strikes", 0) + 1,
+                        "since": _bump(prev_ships, sym, "trade"), "route_cycles": 0}
         else:
             # no usable prior route → take the best fresh route neither handed out this
             # window (used) nor inbound with another trader (may be None → idle)
@@ -150,7 +188,7 @@ def reconcile(prev: dict | None, partition: dict, ranked: list, *, route_strikes
             if route:
                 used.add(_route_key(route))
             new[sym] = {"role": "trade", "route": route, "station": None,
-                        "strikes": 0, "since": 0}
+                        "strikes": 0, "since": 0, "route_cycles": 0}
         if lead_extra:                      # a demoted lead carries its strikeout state
             new[sym].update(lead_extra)
 

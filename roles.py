@@ -28,6 +28,17 @@ def can_mine(ship: dict) -> bool:
                for m in ship.get("mounts", []) or [])
 
 
+def can_survey(ship: dict) -> bool:
+    """True iff the ship carries a SURVEYOR mount (``MOUNT_SURVEYOR_*``) — it can chart an
+    asteroid's deposits so extracts target the richest signature instead of mining blind
+    (surveyed extracts yield the survey's goods; the COMMAND frigate ships with one).
+    Deliberately NOT a role of its own: surveying is an add-on the mining loop uses when
+    the hull it's driving happens to carry the mount — a fleet with no free surveyor just
+    mines plain, exactly as before v2.7."""
+    return any("SURVEYOR" in (m.get("symbol") or "")
+               for m in ship.get("mounts", []) or [])
+
+
 def can_siphon(ship: dict) -> bool:
     """True iff the ship carries a GAS SIPHON mount (``MOUNT_GAS_SIPHON_*``) — it can siphon
     gas giants (HYDROCARBON / LIQUID_HYDROGEN / LIQUID_NITROGEN). Higher yield than ore mining

@@ -113,6 +113,119 @@ def test_exchange_route_also_carries_prices():
     assert r["volume"] == 10          # buy-leg volume (A) still carried for scoring
 
 
+# ── time-aware lane scoring (v2.7) ─────────────────────────────────────────────────────────
+
+
+def test_time_aware_scoring_prefers_the_near_lane_over_a_fatter_far_one():
+    # Time-blind, IRON wins (50×80=4000 > 40×60=2400); but its sink is 400 units out
+    # while FUEL's is 10 — priced per second of ship time, the near lane compounds
+    # faster and must outrank the fat-but-far one.
+    markets = [
+        _mkt("NEAR-EXP", [_good("FUEL", "EXPORT", purchase=10, vol=60)]),
+        _mkt("NEAR-IMP", [_good("FUEL", "IMPORT", sell=50, supply="SCARCE")]),
+        _mkt("FAR-EXP", [_good("IRON", "EXPORT", purchase=10, vol=80)]),
+        _mkt("FAR-IMP", [_good("IRON", "IMPORT", sell=60, supply="SCARCE")]),
+    ]
+    coords = {"NEAR-EXP": (0, 0), "NEAR-IMP": (0, 10),
+              "FAR-EXP": (0, 0), "FAR-IMP": (0, 400)}
+    assert analysis.rank_routes(markets, min_margin=1)[0]["good"] == "IRON"
+    assert analysis.rank_routes(markets, min_margin=1, coords=coords)[0]["good"] == "FUEL"
+
+
+def test_time_blind_fallback_only_when_the_whole_ranking_is_time_blind():
+    markets = [
+        _mkt("A", [_good("IRON_ORE", "EXPORT", purchase=10, vol=60)]),
+        _mkt("B", [_good("IRON_ORE", "IMPORT", sell=50, supply="SCARCE")]),
+    ]
+    # no coords at all → the exact pre-v2.7 score (margin × buy-leg volume)
+    assert analysis.rank_routes(markets, min_margin=1)[0]["score"] == 40 * 60
+    # WITH a map, an unmapped endpoint gets the pessimistic penalty-DISTANCE score, not
+    # the raw base: raw margin × volume is credits/VISIT while mapped routes score
+    # credits/SECOND, and mixing the units let any coord-unknown lane structurally
+    # dominate every mapped one (see test_unmapped_route_cannot_dominate below).
+    partial = analysis.rank_routes(markets, min_margin=1, coords={"A": (0, 0)})[0]
+    d = analysis._UNMAPPED_DIST
+    expected = ((40 * 60 - d * analysis._FUEL_CR_PER_DIST)
+                / (d * 25.0 / analysis._NOMINAL_SPEED
+                   + analysis._ROUTE_STOPS * analysis._STOP_OVERHEAD_S))
+    assert abs(partial["score"] - expected) < 1e-9
+    # …and it never errors: the route stays ranked, just at unknown-distance pessimism.
+    assert partial["good"] == "IRON_ORE"
+
+
+def test_unmapped_route_cannot_dominate_a_mapped_ranking():
+    # The mixed-scale inversion: a mediocre lane recorded via an unmapped (e.g. page-2)
+    # market — 15 margin × 10 vol = 150 cr/visit — must NOT outrank a mapped lane worth
+    # 2400 cr/visit whose endpoints are 10 units apart. With the raw-base fallback the
+    # unmapped lane scored 150 against the mapped lane's ~62 cr/SECOND and took the top
+    # slot (and the haulers); commensurable scoring keeps the real winner on top.
+    markets = [
+        _mkt("A1", [_good("FUEL", "EXPORT", purchase=10, vol=60)]),
+        _mkt("B1", [_good("FUEL", "IMPORT", sell=50, supply="SCARCE")]),
+        _mkt("P2-EXP", [_good("IRON", "EXPORT", purchase=10, vol=10)]),
+        _mkt("P2-IMP", [_good("IRON", "IMPORT", sell=25, supply="SCARCE")]),
+    ]
+    coords = {"A1": (0, 0), "B1": (0, 10)}       # the IRON endpoints are unmapped
+    ranked = analysis.rank_routes(markets, min_margin=1, coords=coords)
+    assert [r["good"] for r in ranked] == ["FUEL", "IRON"]
+
+
+def test_exchange_fallback_is_time_aware_too():
+    # Two identical sinks for the same exchange spread — the nearer one must rank first.
+    markets = [
+        _mkt("A", [_good("ANTIMATTER", "EXCHANGE", purchase=100, sell=90, vol=10)]),
+        _mkt("B", [_good("ANTIMATTER", "EXCHANGE", purchase=160, sell=150, vol=10)]),
+        _mkt("C", [_good("ANTIMATTER", "EXCHANGE", purchase=160, sell=150, vol=10)]),
+    ]
+    coords = {"A": (0, 0), "B": (0, 10), "C": (0, 1000)}
+    top = analysis.rank_routes(markets, min_margin=1, coords=coords)[0]
+    assert (top["buy_at"], top["sell_at"]) == ("A", "B")
+
+
+# ── contract ride-along picker (v2.7) ──────────────────────────────────────────────────────
+
+
+def test_ride_along_picks_the_best_margin_export_the_delivery_stop_imports():
+    origin = [_good("FUEL", "EXPORT", purchase=100),
+              _good("TOOLS", "EXPORT", purchase=50),
+              _good("GOLD", "IMPORT", sell=900)]          # an IMPORT here is not a buy
+    markets = [_mkt("DELIV", [_good("FUEL", "IMPORT", sell=130),
+                              _good("TOOLS", "IMPORT", sell=120)])]
+    pick = analysis.ride_along_pick(origin, markets, "DELIV", min_margin=1)
+    assert pick["good"] == "TOOLS" and pick["sell_at"] == "DELIV"
+    assert pick["margin"] == 70                            # 120−50 beats FUEL's 30
+
+
+def test_ride_along_respects_min_margin_and_excludes_the_contract_good():
+    origin = [_good("FUEL", "EXPORT", purchase=100), _good("TOOLS", "EXPORT", purchase=50)]
+    markets = [_mkt("DELIV", [_good("FUEL", "IMPORT", sell=130),
+                              _good("TOOLS", "IMPORT", sell=120)])]
+    # the min_margin knob gates it exactly like a route
+    assert analysis.ride_along_pick(origin, markets, "DELIV", min_margin=100) is None
+    # the contract good itself must never ride along (it would over-deliver)
+    pick = analysis.ride_along_pick(origin, markets, "DELIV", min_margin=1, exclude="TOOLS")
+    assert pick["good"] == "FUEL"
+
+
+def test_ride_along_nearby_sink_needs_proven_coords_within_the_detour_cap():
+    origin = [_good("TOOLS", "EXPORT", purchase=50)]
+    markets = [_mkt("NEARBY", [_good("TOOLS", "IMPORT", sell=120)])]
+    coords = {"DELIV": (0, 0), "NEARBY": (0, 30)}
+    pick = analysis.ride_along_pick(origin, markets, "DELIV", min_margin=1, coords=coords)
+    assert pick["good"] == "TOOLS" and pick["sell_at"] == "NEARBY"
+    # beyond the detour cap → not a sink; unmapped → can't PROVE it's nearby → not a sink
+    far = {"DELIV": (0, 0), "NEARBY": (0, 500)}
+    assert analysis.ride_along_pick(origin, markets, "DELIV", min_margin=1, coords=far) is None
+    assert analysis.ride_along_pick(origin, markets, "DELIV", min_margin=1) is None
+
+
+def test_ride_along_none_when_nothing_overlaps():
+    origin = [_good("FUEL", "EXPORT", purchase=100)]
+    markets = [_mkt("DELIV", [_good("TOOLS", "IMPORT", sell=120)])]
+    assert analysis.ride_along_pick(origin, markets, "DELIV", min_margin=1) is None
+    assert analysis.ride_along_pick([], [], "DELIV") is None
+
+
 # ── working-capital sizing (affordable_units) ──────────────────────────────────────────────
 
 

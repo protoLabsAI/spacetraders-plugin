@@ -95,6 +95,110 @@ def test_miners_and_siphoners_keep_capability_role():
     assert pl["ships"]["S1"]["role"] == "siphon"
 
 
+# ── proactive route rotation (v2.7) — swap off a lane BEFORE it saturates ───────────────
+
+
+def test_rotation_counter_increments_only_on_profitable_holds():
+    part = _partition(traders=["LEAD", "H1"])
+    pl = plan.reconcile({}, part, [R1, R2])
+    assert pl["ships"]["H1"]["route_cycles"] == 0          # fresh pick — nothing held yet
+    pl = plan.reconcile(pl, part, [R1, R2])
+    assert pl["ships"]["H1"]["route_cycles"] == 1          # one profitable hold
+    pl = plan.reconcile(pl, part, [R1, R2])
+    assert pl["ships"]["H1"]["route_cycles"] == 2
+    # the route drops out of the fresh ranking → a HELD (strike) window is not a
+    # profitable hold — the consecutive count restarts
+    pl = plan.reconcile(pl, part, [R2], route_strikes=2)
+    assert pl["ships"]["H1"]["strikes"] == 1
+    assert pl["ships"]["H1"]["route_cycles"] == 0
+
+
+def test_rotation_swaps_to_the_best_unused_fresh_route_at_the_threshold():
+    prev = {"ships": {"H1": {"role": "trade", "route": R1, "station": None,
+                             "strikes": 0, "since": 5, "route_cycles": 3}}}
+    pl = plan.reconcile(prev, _partition(traders=["LEAD", "H1"]),
+                        [R1, R2], route_rotate_cycles=4)
+    assert pl["ships"]["H1"]["route"] == R2                # rotated off the held lane
+    assert pl["ships"]["H1"]["route_cycles"] == 0          # counter reset on the swap
+
+
+def test_rotation_never_steals_and_never_idles():
+    # H2 carries R2 in — rotation must not steal it (no-steal intact), and with no
+    # OTHER fresh alternative H1 keeps its lane (never idle a hauler for rotation).
+    prev = {"ships": {"H1": {"role": "trade", "route": R1, "station": None,
+                             "strikes": 0, "since": 9, "route_cycles": 7},
+                      "H2": {"role": "trade", "route": R2, "station": None,
+                             "strikes": 0, "since": 2, "route_cycles": 0}}}
+    pl = plan.reconcile(prev, _partition(traders=["LEAD", "H1", "H2"]),
+                        [R1, R2], route_rotate_cycles=4)
+    assert pl["ships"]["H1"]["route"] == R1                # kept — no alternative existed
+    assert pl["ships"]["H2"]["route"] == R2                # holder undisturbed
+    # the counter keeps riding above the threshold, so the swap fires the first window
+    # an alternative actually appears
+    assert pl["ships"]["H1"]["route_cycles"] == 8
+    R3 = _route("GOLD", "E", "F")
+    pl2 = plan.reconcile(pl, _partition(traders=["LEAD", "H1", "H2"]),
+                         [R1, R2, R3], route_rotate_cycles=4)
+    assert pl2["ships"]["H1"]["route"] == R3
+
+
+def test_rotation_rests_the_vacated_lane_instead_of_reshuffling():
+    # THE deploy steady state: haulers assigned in the same window advance route_cycles
+    # in lockstep, so at every threshold window they ALL rotate together. The vacated
+    # lane must REST this window — freeing it mid-reconcile handed the just-saturated
+    # R1 straight to H2 (zero breather, both haulers churning position, recurring every
+    # threshold window as a fleet-wide reshuffle).
+    R3 = _route("GOLD", "E", "F")
+    prev = {"ships": {"H1": {"role": "trade", "route": R1, "station": None,
+                             "strikes": 0, "since": 9, "route_cycles": 3},
+                      "H2": {"role": "trade", "route": R2, "station": None,
+                             "strikes": 0, "since": 9, "route_cycles": 3}}}
+    part = _partition(traders=["LEAD", "H1", "H2"])
+    pl = plan.reconcile(prev, part, [R1, R2, R3], route_rotate_cycles=4)
+    assert pl["ships"]["H1"]["route"] == R3                # rotated onto the spare lane
+    assert pl["ships"]["H2"]["route"] == R2                # kept — NOT the vacated R1
+    held = {a["route"]["good"] for a in pl["ships"].values() if a.get("route")}
+    assert "FUEL" not in held                              # R1 rests this window
+    # NEXT reconcile nobody carries R1 in, so it re-enters the pool: H2 (still over the
+    # threshold) rotates onto it after exactly one breather window — and the staggered
+    # pickup has desynced the two counters, breaking the lockstep for good.
+    pl2 = plan.reconcile(pl, part, [R1, R2, R3], route_rotate_cycles=4)
+    assert pl2["ships"]["H2"]["route"] == R1
+    assert pl2["ships"]["H1"]["route"] == R3               # under threshold — undisturbed
+
+
+def test_fresh_pick_never_grabs_a_lane_vacated_by_rotation_this_window():
+    # The else-branch has the same hole as the alt scan: a routeless hauler processed
+    # after the rotation must not re-man the lane it just vacated.
+    R3 = _route("GOLD", "E", "F")
+    prev = {"ships": {"H1": {"role": "trade", "route": R1, "station": None,
+                             "strikes": 0, "since": 9, "route_cycles": 3}}}
+    pl = plan.reconcile(prev, _partition(traders=["LEAD", "H1", "H3"]),
+                        [R1, R2, R3], route_rotate_cycles=4)
+    assert pl["ships"]["H1"]["route"] == R2                # best free alt at the threshold
+    assert pl["ships"]["H3"]["route"] == R3                # fresh pick skips the vacated R1
+
+
+def test_rotation_knob_zero_disables():
+    prev = {"ships": {"H1": {"role": "trade", "route": R1, "station": None,
+                             "strikes": 0, "since": 20, "route_cycles": 19}}}
+    pl = plan.reconcile(prev, _partition(traders=["LEAD", "H1"]),
+                        [R1, R2], route_rotate_cycles=0)
+    assert pl["ships"]["H1"]["route"] == R1                # never rotated
+    assert pl["ships"]["H1"]["route_cycles"] == 20
+
+
+def test_rotation_tolerates_legacy_plan_state_without_the_counter():
+    # A pre-2.7 plan file has no route_cycles on the assignment — the counter starts
+    # from zero instead of crashing or insta-rotating (safe deploy onto live state).
+    prev = {"ships": {"H1": {"role": "trade", "route": R1, "station": None,
+                             "strikes": 0, "since": 40}}}
+    pl = plan.reconcile(prev, _partition(traders=["LEAD", "H1"]),
+                        [R1, R2], route_rotate_cycles=4)
+    assert pl["ships"]["H1"]["route"] == R1
+    assert pl["ships"]["H1"]["route_cycles"] == 1
+
+
 # ── contract-lead strikeouts — demote a lead the contract slot keeps idling ─────────────
 
 

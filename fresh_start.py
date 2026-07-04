@@ -12,6 +12,10 @@ and — for the kick — the server running on 127.0.0.1:7870.
     PYTHONPATH=. python config/plugins/spacetraders/fresh_start.py     # reuse saved token, just seed + kick
 """
 
+# `-> str | None` below is evaluated at def time — without this the script dies at
+# import on Python 3.9 (same class of break test_py39_compat.py guards against).
+from __future__ import annotations
+
 import asyncio
 import os
 import sys
