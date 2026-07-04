@@ -98,6 +98,25 @@ def gate_spend_budget(credits: int, reserve_floor: int, buy_buffer: int,
     return max(0, int(min(credits - floor, frac * credits)))
 
 
+def market_sources(price_map: list[dict], good: str) -> list[str]:
+    """Waypoints the CACHED price map already shows SELLING ``good`` — EXPORT/EXCHANGE
+    rows (st_find_market's buy side), read for free from the probes' recorded market
+    visits. The gate-supply job consults this BEFORE a live ``_good_markets`` sweep:
+    that sweep is a GET per marketplace (the engine's burstiest pattern on the fleet's
+    one shared rate budget), so re-running it per delivery round would tax every window.
+    IMPORT-only rows are excluded — you can technically buy at an importer but at the
+    marked-up side of the spread, and the construction budget shouldn't fund that. A
+    miss here just falls back to the live sweep. Pure — host-free testable."""
+    want = good.upper()
+    out = []
+    for m in price_map or []:
+        for g in m.get("tradeGoods", []) or []:
+            if g.get("symbol") == want and g.get("type") in ("EXPORT", "EXCHANGE"):
+                out.append(m.get("waypointSymbol"))
+                break
+    return out
+
+
 def campaign_brief(system: str, targets: list[dict], *, probe: str) -> str:
     """The background explorer's marching orders — a bounded, concrete worklist (a
     detached worker with a vague brief wanders; one with a checklist finishes)."""

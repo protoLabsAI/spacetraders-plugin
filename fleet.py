@@ -1129,13 +1129,23 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
     construction site, round trip after round trip until the window ends or a guard
     stops it. Every round re-reads the site (other agents supply it too) and re-budgets
     from LIVE credits (``gate_spend_budget`` — never below max(reserve_floor,
-    buy_buffer/2), never more than max_spend_frac of the treasury). A missing good with
-    no in-system source is logged ONCE per window and skipped — never a wedge; when no
-    gap good has a source the job ends cleanly."""
-    from .exploration import construction_gaps, gate_spend_budget
+    buy_buffer/2), never more than max_spend_frac of the treasury). Materials a prior
+    (cut) window already bought are delivered FIRST — before the budget gate and before
+    any shopping leg could dump them. Sources resolve from the cached price map when it
+    knows a seller (a live ``_good_markets`` sweep only when it doesn't) and are
+    memoized per window — the sweep is the engine's burstiest call pattern, so a
+    per-round rescan would tax the whole fleet's rate budget. A missing good with no
+    in-system source is logged ONCE per window and skipped — never a wedge; when no gap
+    good has a source the job ends cleanly."""
+    from . import prices as _P
+    from .exploration import construction_gaps, gate_spend_budget, market_sources
     system = T._system_of(gate_wp)
     runs, delivered = 0, 0
     no_source: set = set()   # goods proven/presumed unsourceable — logged once per window
+    sources: dict = {}       # good → seller list, resolved ONCE per window: listings are
+    #                          stable within a window (only PRICES drift, and the buy leg
+    #                          re-reads the live price anyway), so re-sweeping per round
+    #                          would just re-tax the shared rate budget for the same answer
     while _now() < deadline:
         try:
             site = await C.call("GET", f"/systems/{system}/waypoints/{gate_wp}/construction")
@@ -1145,58 +1155,83 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
         if not gaps:
             return (f"gate {gate_wp} needs nothing — construction complete "
                     f"({runs} run(s), {delivered} units)")
-        budget = gate_spend_budget(await _credits(), KNOBS.get("reserve_floor") or 0,
-                                   KNOBS.get("buy_buffer") or 0, KNOBS.get("max_spend_frac"),
-                                   KNOBS.get("gate_buffer") or 0)
-        if budget <= 0:
-            return (f"gate supply holding — treasury at/below the gate floors "
-                    f"({runs} run(s), {delivered} units delivered)")
-        # First gap good an in-system market actually SELLS (st_find_market's buy side —
-        # exports/exchange). An unproven scan (incomplete pagination / a lost market GET)
-        # is treated like no source: skip THIS window, retry next — never buy blind.
-        pick = None
-        for g in gaps:
-            good = g["good"]
-            if good in no_source:
-                continue
-            try:
-                sources, _ = await T._good_markets(system, good)
-                why = "no in-system market sells it"
-            except C.SpaceTradersError as e:
-                sources, why = [], f"source scan unproven ({e})"
-            if sources:
-                pick = (good, g["missing"], sources[0])
-                break
-            no_source.add(good)
-            if log:
-                log(f"{sym}: gate needs {g['missing']}×{good} but {why} — "
-                    f"skipping it this window")
-        if pick is None:
-            missing = ", ".join(g["good"] for g in gaps)
-            return (f"gate supply skipped — no in-system source for any missing good "
-                    f"({missing}) ({runs} run(s), {delivered} units)")
-        good, missing, src = pick
-        if not await travel_to(sym, src, log=log):
-            return (f"gate supply stopped — couldn't reach source {src} "
-                    f"({runs} run(s), {delivered} units)")
-        await _dump_except(sym, good, log=log)
-        price, _ = await _good_price(src, good)
-        if not price:
-            no_source.add(good)   # can't read a live price → don't buy blind; try another good
-            continue
+        # Leftover-first: a cut window / failed gate leg leaves BOUGHT materials in the
+        # hold. Deliver them before shopping — the source leg below would _dump_except
+        # them (selling paid-for construction goods back at a loss, or jettisoning
+        # them), and the budget gate must never strand cargo the treasury already
+        # funded: delivering costs nothing and frees the hauler either way.
         s = await _ship(sym)
-        room = s["cargo"]["capacity"] - s["cargo"]["units"]
-        want = min(room, missing, budget // price)
-        if want <= 0:
-            return (f"gate supply holding — budget {budget:,} cr won't buy a unit of "
-                    f"{good} @ {price} ({runs} run(s), {delivered} units)")
-        await _buy(sym, good, want, log=log)
-        held = await _held(sym, good)
-        if held == 0:
-            return (f"gate supply stopped — couldn't buy {good} at {src} "
-                    f"({runs} run(s), {delivered} units)")
+        gap_goods = {g["good"] for g in gaps}
+        carry = next((it for it in s["cargo"]["inventory"]
+                      if it["symbol"] in gap_goods and it["units"] > 0), None)
+        if carry is not None:
+            # Capped at the LIVE gap: another agent may have supplied the site since
+            # this cargo was bought, and over-delivering errors the supply call. Any
+            # residue simply stops matching a gap next round and is sold off normally.
+            gap = next(g["missing"] for g in gaps if g["good"] == carry["symbol"])
+            good, held = carry["symbol"], min(carry["units"], gap)
+        else:
+            budget = gate_spend_budget(await _credits(), KNOBS.get("reserve_floor") or 0,
+                                       KNOBS.get("buy_buffer") or 0, KNOBS.get("max_spend_frac"),
+                                       KNOBS.get("gate_buffer") or 0)
+            if budget <= 0:
+                return (f"gate supply holding — treasury at/below the gate floors "
+                        f"({runs} run(s), {delivered} units delivered)")
+            # First gap good an in-system market actually SELLS (st_find_market's buy
+            # side — exports/exchange). The CACHED price map answers first (free — the
+            # probes' recorded market visits carry the export/exchange types); only a
+            # blind cache falls back to the live _good_markets sweep, and either answer
+            # is memoized for the window. An unproven sweep (incomplete pagination / a
+            # lost market GET) is treated like no source: skip THIS window, retry next
+            # — never buy blind.
+            pick = None
+            for g in gaps:
+                good = g["good"]
+                if good in no_source:
+                    continue
+                if good not in sources:
+                    why = "no in-system market sells it"
+                    cached = market_sources(_P.price_map(system), good)
+                    if cached:
+                        sources[good] = cached
+                    else:
+                        try:
+                            sources[good], _ = await T._good_markets(system, good)
+                        except C.SpaceTradersError as e:
+                            sources[good], why = [], f"source scan unproven ({e})"
+                if sources[good]:
+                    pick = (good, g["missing"], sources[good][0])
+                    break
+                no_source.add(good)
+                if log:
+                    log(f"{sym}: gate needs {g['missing']}×{good} but {why} — "
+                        f"skipping it this window")
+            if pick is None:
+                missing = ", ".join(g["good"] for g in gaps)
+                return (f"gate supply skipped — no in-system source for any missing good "
+                        f"({missing}) ({runs} run(s), {delivered} units)")
+            good, missing, src = pick
+            if not await travel_to(sym, src, log=log):
+                return (f"gate supply stopped — couldn't reach source {src} "
+                        f"({runs} run(s), {delivered} units)")
+            await _dump_except(sym, good, log=log)
+            price, _ = await _good_price(src, good)
+            if not price:
+                no_source.add(good)   # can't read a live price → don't buy blind; try another good
+                continue
+            s = await _ship(sym)
+            room = s["cargo"]["capacity"] - s["cargo"]["units"]
+            want = min(room, missing, budget // price)
+            if want <= 0:
+                return (f"gate supply holding — budget {budget:,} cr won't buy a unit of "
+                        f"{good} @ {price} ({runs} run(s), {delivered} units)")
+            await _buy(sym, good, want, log=log)
+            held = await _held(sym, good)
+            if held == 0:
+                return (f"gate supply stopped — couldn't buy {good} at {src} "
+                        f"({runs} run(s), {delivered} units)")
         if not await travel_to(sym, gate_wp, log=log):
-            return f"bought {held}×{good} but couldn't reach the gate {gate_wp} — holding"
+            return f"holding {held}×{good} but couldn't reach the gate {gate_wp}"
         try:
             await C.call("POST", f"/my/ships/{sym}/dock")
             await C.call("POST",

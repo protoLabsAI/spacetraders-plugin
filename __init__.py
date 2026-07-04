@@ -334,11 +334,29 @@ def register(registry) -> None:
                 credits = (await call("GET", "/my/agent")).get("credits", 0)
             except Exception as e:  # noqa: BLE001
                 return VerifyResult(False, f"could not read credits: {e}", "")
+            from .knobs import KNOBS
             args = spec.get("args") or {}
-            floor = args.get("floor")
-            if floor is None:
-                from .knobs import KNOBS
-                floor = KNOBS.get("idle_capital_floor")
+            floor = int(args.get("floor") or KNOBS.get("idle_capital_floor"))
+            # Banking exception: while the home gate is under construction the engine
+            # is DELIBERATELY saving toward gate_buffer — the gate rung spends the
+            # surplus the moment it clears — so the effective floor rises to
+            # gate_buffer (watches.idle_floor) and normal banking never wakes the
+            # agent. Checked lazily (only once credits clear the base floor: two cheap
+            # GETs per poll at most) and failing OPEN to the base floor: if the gate
+            # can't be read, the watch stays willing to trip — silence is the failure
+            # mode this tripwire exists to kill.
+            banking = False
+            if credits > floor:
+                try:
+                    from . import fleet
+                    ships = await call("GET", "/my/ships", params={"limit": 1})
+                    system = ships[0]["nav"]["systemSymbol"] if ships else None
+                    gate_wp = await fleet._gate_under_construction(system) if system else None
+                    if gate_wp:
+                        floor = watches.idle_floor(floor, True, KNOBS.get("gate_buffer") or 0)
+                        banking = credits <= floor
+                except Exception:  # noqa: BLE001 — unknown gate ⇒ base floor (fail toward waking)
+                    pass
             lookback = float(args.get("lookback_s", 5400.0))
             st = watches.load_state()
             now = time.time()
@@ -351,7 +369,11 @@ def register(registry) -> None:
                 else:
                     st["capital_over_floor_since"] = since
                 watches.save_state(st)
-            if credits <= int(floor):
+            if banking:
+                detail = (f"credits {credits:,} banking toward the gate build — the idle "
+                          f"floor rises to gate_buffer ({int(floor):,}) while the gate is "
+                          f"under construction")
+            elif credits <= int(floor):
                 detail = f"credits {credits:,} at/below the idle floor {int(floor):,} — capital is working"
             elif met:
                 detail = (f"credits {credits:,} sat over {int(floor):,} for "

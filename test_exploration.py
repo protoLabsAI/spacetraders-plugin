@@ -120,3 +120,25 @@ def test_gate_spend_budget_missing_frac_knob_disables_that_cap():
 
 def test_gate_spend_budget_never_negative():
     assert X.gate_spend_budget(1_000_000, 25_000, 2_500_000, 1.0, 1_000_000) == 0
+
+
+def test_market_sources_reads_export_and_exchange_from_the_cached_map():
+    # The gate job's FREE source lookup: the probes' recorded market visits already
+    # know who sells a good — EXPORT/EXCHANGE rows are buy-side, IMPORT is the
+    # marked-up side of the spread (never fund construction at it).
+    pm = [{"waypointSymbol": "X1-A", "tradeGoods": [{"symbol": "FAB_MATS", "type": "EXPORT"}]},
+          {"waypointSymbol": "X1-B", "tradeGoods": [{"symbol": "FAB_MATS", "type": "IMPORT"}]},
+          {"waypointSymbol": "X1-C", "tradeGoods": [{"symbol": "FAB_MATS", "type": "EXCHANGE"},
+                                                    {"symbol": "FUEL", "type": "EXPORT"}]}]
+    assert X.market_sources(pm, "FAB_MATS") == ["X1-A", "X1-C"]
+    assert X.market_sources(pm, "fab_mats") == ["X1-A", "X1-C"]   # symbol case-normalized
+
+
+def test_market_sources_blind_map_is_empty_not_wrong():
+    # No cached rows (or rows without the type field — the pre-migration schema) must
+    # return [], sending the caller to the live sweep — never a false "no seller".
+    assert X.market_sources([], "FAB_MATS") == []
+    assert X.market_sources(None, "FAB_MATS") == []
+    assert X.market_sources(
+        [{"waypointSymbol": "X1-A", "tradeGoods": [{"symbol": "FAB_MATS", "type": None}]}],
+        "FAB_MATS") == []

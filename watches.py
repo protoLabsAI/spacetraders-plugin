@@ -82,10 +82,13 @@ def save_state(st: dict) -> None:
 
 
 def clear_epoch_state() -> None:
-    """A universe wipe invalidates the treasury history: drop the high-water mark but
-    KEEP the new reset epoch (the reset watch just learned it)."""
+    """A universe wipe invalidates the treasury history: drop the high-water mark AND
+    the capital-deployment clocks (over-floor since / last deployment — a dead epoch's
+    rich treasury or stale ship buy must not color the new epoch's idle-capital story)
+    but KEEP the new reset epoch (the reset watch just learned it)."""
     st = load_state()
-    st.pop("high_water", None)
+    for k in ("high_water", "capital_over_floor_since", "last_deployment"):
+        st.pop(k, None)
     save_state(st)
 
 
@@ -203,6 +206,17 @@ def idle_capital(credits: int, floor: int, over_since: float | None,
         return (False, now)
     quiet_start = max(over_since, last_deployment or 0.0)
     return (now - quiet_start > lookback_s, over_since)
+
+
+def idle_floor(base: int, gate_building: bool, gate_buffer: int) -> int:
+    """The EFFECTIVE st-idle-capital floor. While the home gate is under construction,
+    banking toward ``gate_buffer`` IS deployment in progress — the gate rung spends the
+    surplus the moment it clears the buffer — so the floor rises to gate_buffer and the
+    watch never nags the fleet for deliberately saving toward a goal the engine itself
+    executes. Gate done (or never building) ⇒ the base floor is back in force. A base
+    floor tuned ABOVE gate_buffer keeps ruling (max, not replace) — the operator's
+    stricter dial always wins. Pure — host-free testable."""
+    return max(int(base), int(gate_buffer)) if gate_building else int(base)
 
 
 def stamp_deployment(now: float | None = None) -> None:
@@ -403,7 +417,10 @@ WATCH_SPECS: list[dict] = [
             "GROUND TRUTH: likely causes are the max_ships cap being reached (consider "
             "st_tune max_ships), a wedged rung (a hull type no in-system yard sells — the "
             "ladder logs 'falling through'), or gate supply stalled on a missing source "
-            "(the engine logs which good has no in-system seller). Diagnose, then either "
+            "(the engine logs which good has no in-system seller). Note: banking toward "
+            "gate_buffer while the gate is building does NOT trip this — the floor rises "
+            "to gate_buffer during construction, so a trip means capital sat above even "
+            "that. Diagnose, then either "
             "DEPLOY the capital (retune max_ships/gate_buffer, supply the gate) or say "
             "explicitly why holding cash is right at this moment."
         ),

@@ -285,6 +285,50 @@ def test_idle_capital_verifier_end_to_end(pkg, reg, tmp_path, monkeypatch):
     assert "capital_over_floor_since" not in watches.load_state()
 
 
+def test_idle_capital_banking_toward_the_gate_stays_quiet(pkg, reg, tmp_path, monkeypatch):
+    # The deliberate-saving shape: the home gate is UNDER CONSTRUCTION and credits sit
+    # between idle_capital_floor and gate_buffer — that cash is queued for the gate
+    # rung (which spends it the moment it clears the buffer), so the effective floor
+    # rises to gate_buffer (watches.idle_floor) and the watch stays quiet EVEN with a
+    # stale over-floor clock. Above gate_buffer the exception ends: idle is idle.
+    import importlib
+    import time as _time
+
+    watches = importlib.import_module(f"{pkg.__name__}.watches")
+    client = importlib.import_module(f"{pkg.__name__}.client")
+    monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "state.json")
+    verify = reg.verifiers["spacetraders:idle_capital"]
+    spec = {"args": {"lookback_s": 5400.0, "floor": 625_000}}
+    building = {
+        "GET /my/agent": {"credits": 900_000},
+        "GET /my/ships": [{"nav": {"systemSymbol": "X1-TEST"}}],
+        "GET /systems/X1-TEST/waypoints": [
+            {"symbol": "X1-TEST-I59", "type": "JUMP_GATE", "isUnderConstruction": True}],
+    }
+    monkeypatch.setattr(client, "call", _fake_call(building))
+    watches.save_state({"capital_over_floor_since": _time.time() - 7_200})  # would trip at 625k
+    res = asyncio.run(verify(spec, None))
+    assert res.met is False and "banking" in res.reason
+    assert "capital_over_floor_since" not in watches.load_state()   # under the raised floor ⇒ clock clears
+
+    # Over gate_buffer the exception ENDS — 2.4M sitting idle trips even while the
+    # gate builds (that's gate supply stalled: exactly what needs waking).
+    monkeypatch.setattr(client, "call",
+                        _fake_call({**building, "GET /my/agent": {"credits": 2_400_000}}))
+    watches.save_state({"capital_over_floor_since": _time.time() - 7_200})
+    res = asyncio.run(verify(spec, None))
+    assert res.met is True
+
+    # An unreadable gate FAILS OPEN to the base floor (silence is the failure mode
+    # this tripwire exists to kill): waypoints unreadable → still trips at 900k.
+    monkeypatch.setattr(client, "call", _fake_call({
+        "GET /my/agent": {"credits": 900_000},
+        "GET /my/ships": [{"nav": {"systemSymbol": "X1-TEST"}}]}))
+    watches.save_state({"capital_over_floor_since": _time.time() - 7_200})
+    res = asyncio.run(verify(spec, None))
+    assert res.met is True
+
+
 def test_capital_deployment_knobs_registered(pkg):
     # Presence, not exact values — persisted local tunes may shadow the defaults, and
     # that's the knob system working as designed.

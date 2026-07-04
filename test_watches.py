@@ -234,9 +234,11 @@ def test_stopped_past_grace_trips_and_keeps_the_clock():
 
 def test_state_roundtrip_and_epoch_clear(tmp_path, monkeypatch):
     monkeypatch.setattr(W, "_state_path", lambda: tmp_path / "state.json")
-    W.save_state({"high_water": 172_000, "reset_date": "2026-06-27"})
-    assert W.load_state() == {"high_water": 172_000, "reset_date": "2026-06-27"}
-    W.clear_epoch_state()   # a wipe drops the mark but keeps the (new) epoch
+    W.save_state({"high_water": 172_000, "reset_date": "2026-06-27",
+                  "capital_over_floor_since": 1_000.0, "last_deployment": 2_000.0})
+    W.clear_epoch_state()   # a wipe drops the treasury history but keeps the (new) epoch
+    # the capital clocks are epoch-scoped too: a dead epoch's rich treasury / stale ship
+    # buy must not color the new epoch's idle-capital story
     assert W.load_state() == {"reset_date": "2026-06-27"}
 
 
@@ -341,6 +343,15 @@ def test_idle_capital_deployment_inside_lookback_holds_the_trip():
     assert W.idle_capital(2_400_000, 625_000, 1_000.0, 3_000.0, 6_500.0, 5_400.0)[0] is False
     # A STALE deployment (older than the lookback) doesn't hold it off.
     assert W.idle_capital(2_400_000, 625_000, 1_000.0, 1_000.0, 6_500.0, 5_400.0)[0] is True
+
+
+def test_idle_floor_rises_to_gate_buffer_while_the_gate_builds():
+    # Banking toward gate_buffer IS deployment in progress — the effective floor rises
+    # so normal saving never wakes the agent; done building, the base floor returns.
+    assert W.idle_floor(625_000, True, 1_000_000) == 1_000_000
+    assert W.idle_floor(625_000, False, 1_000_000) == 625_000
+    # an operator's STRICTER base floor keeps ruling (max, not replace)
+    assert W.idle_floor(1_500_000, True, 1_000_000) == 1_500_000
 
 
 def test_stamp_deployment_persists_ground_truth(tmp_path, monkeypatch):

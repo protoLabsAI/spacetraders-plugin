@@ -9,7 +9,11 @@ counting-mock yards), the gate-supply job respects the spend floors
 (max(reserve_floor, buy_buffer/2) + max_spend_frac via gate_spend_budget), skips a
 missing-source good cleanly (logged once, never a wedge), stamps ``last_deployment``
 + emits ``construction_supplied`` on a delivery, and the dispatch cap gives gate duty
-at most ONE hauler per window — never the contract lead.
+at most ONE hauler per window — never the contract lead. Rate-budget discipline:
+sources resolve from the CACHED price map first (zero live sweeps on a hit) and are
+memoized per window either way. Restart resilience: materials a cut window left in
+the hold are delivered FIRST — before the budget gate or a shopping leg could dump
+paid-for cargo.
 """
 
 from __future__ import annotations
@@ -214,13 +218,17 @@ class FakeGateGame:
         return {}
 
 
-def _wire_gate(fleet, watches, monkeypatch, game, tmp_path, *, sources: dict,
-               clock=(0.0, 100.0)):
+def _wire_gate(fleet, prices, watches, monkeypatch, game, tmp_path, *, sources: dict,
+               clock=(0.0, 100.0), price_map=()):
     """sources: good → in-system seller list the T._good_markets seam returns; every
-    scan is recorded on ``game.scans`` (the once-per-window log assert reads it)."""
+    LIVE sweep is recorded on ``game.scans`` (the once-per-window + zero-on-cache-hit
+    asserts read it). price_map: what the cached price store already knows — the
+    job's FIRST source lookup (empty by default so tests of the sweep path stay
+    blind-cache)."""
     monkeypatch.setattr(fleet.C, "call", game.call)
     monkeypatch.setattr(fleet, "KNOBS", _K())
     monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "wstate.json")
+    monkeypatch.setattr(prices, "price_map", lambda system, max_age=3600.0: list(price_map))
     game.scans = []
 
     async def travel(sym, dest, *, max_hops=12, log=None):
@@ -240,11 +248,11 @@ def _wire_gate(fleet, watches, monkeypatch, game, tmp_path, *, sources: dict,
 def test_gate_supply_respects_the_spend_floors(mods, monkeypatch, tmp_path):
     # credits 1.05M, floor max(25k, 600k/2)=300k, frac 0.5 → budget 525k; at 20k/unit
     # that's 26 units — NOT the 40-unit hold or the 1,280-unit gap.
-    fleet, _, _, watches = mods
+    fleet, _, prices, watches = mods
     game = FakeGateGame(credits=1_050_000, price=20_000,
                         materials=[{"tradeSymbol": "FAB_MATS",
                                     "required": 1280, "fulfilled": 0}])
-    _wire_gate(fleet, watches, monkeypatch, game, tmp_path,
+    _wire_gate(fleet, prices, watches, monkeypatch, game, tmp_path,
                sources={"FAB_MATS": [SRC]}, clock=(0.0, 100.0))
     emitted = []
     monkeypatch.setattr(fleet.E, "emit", lambda ev, data=None: emitted.append((ev, data)) or True)
@@ -264,11 +272,11 @@ def test_gate_supply_respects_the_spend_floors(mods, monkeypatch, tmp_path):
 def test_gate_supply_ends_cleanly_when_nothing_is_sourceable(mods, monkeypatch, tmp_path):
     # ADVANCED_CIRCUITRY has no in-system seller and it's the only gap: no buy, no
     # wedge — the job ends with a clear reason instead of spinning to deadline.
-    fleet, _, _, watches = mods
+    fleet, _, prices, watches = mods
     game = FakeGateGame(credits=2_400_000, price=20_000,
                         materials=[{"tradeSymbol": "ADVANCED_CIRCUITRY",
                                     "required": 400, "fulfilled": 0}])
-    _wire_gate(fleet, watches, monkeypatch, game, tmp_path,
+    _wire_gate(fleet, prices, watches, monkeypatch, game, tmp_path,
                sources={}, clock=(0.0, 1.0, 2.0, 100.0))
     logs: list = []
 
@@ -283,38 +291,84 @@ def test_gate_supply_missing_source_is_logged_once_and_skipped_across_rounds(mod
                                                                              monkeypatch,
                                                                              tmp_path):
     # Mixed gaps across TWO rounds: the unsourceable good is scanned + logged exactly
-    # once for the window (the no_source cache), while the sourceable one keeps flowing.
-    fleet, _, _, watches = mods
+    # once for the window (the no_source cache), and the sourceable one keeps flowing
+    # off ONE live sweep (the window memo) — a per-round rescan regression shows here.
+    fleet, _, prices, watches = mods
     game = FakeGateGame(credits=2_400_000, price=20_000,
                         materials=[{"tradeSymbol": "ADVANCED_CIRCUITRY",
                                     "required": 400, "fulfilled": 0},
                                    {"tradeSymbol": "FAB_MATS",
                                     "required": 1280, "fulfilled": 0}])
-    _wire_gate(fleet, watches, monkeypatch, game, tmp_path,
+    _wire_gate(fleet, prices, watches, monkeypatch, game, tmp_path,
                sources={"FAB_MATS": [SRC]}, clock=(0.0, 1.0, 100.0))
     logs: list = []
 
     asyncio.run(fleet.job_gate_supply(SHIP, GATE, deadline=50.0, log=logs.append))
 
     assert [g for g, _ in game.supplies] == ["FAB_MATS", "FAB_MATS"]   # two rounds ran
-    assert game.scans == ["ADVANCED_CIRCUITRY", "FAB_MATS", "FAB_MATS"]  # AC never re-scanned
+    assert game.scans == ["ADVANCED_CIRCUITRY", "FAB_MATS"]   # one sweep each, ever
     assert sum("ADVANCED_CIRCUITRY" in ln for ln in logs) == 1           # logged once
 
 
 def test_gate_supply_holds_below_the_gate_buffer(mods, monkeypatch, tmp_path):
     # Under gate_buffer the budget is 0 — gate supply is a SURPLUS behavior and must
     # hand the window back without buying anything.
-    fleet, _, _, watches = mods
+    fleet, _, prices, watches = mods
     game = FakeGateGame(credits=900_000, price=20_000,
                         materials=[{"tradeSymbol": "FAB_MATS",
                                     "required": 1280, "fulfilled": 0}])
-    _wire_gate(fleet, watches, monkeypatch, game, tmp_path,
+    _wire_gate(fleet, prices, watches, monkeypatch, game, tmp_path,
                sources={"FAB_MATS": [SRC]}, clock=(0.0, 100.0))
 
     res = asyncio.run(fleet.job_gate_supply(SHIP, GATE, deadline=50.0))
 
     assert game.purchases == [] and game.supplies == []
     assert "holding" in res
+
+
+def test_gate_supply_sources_from_the_cached_price_map_without_a_live_sweep(mods,
+                                                                            monkeypatch,
+                                                                            tmp_path):
+    # Rate-budget discipline: when the probes' recorded market visits already know a
+    # seller (an EXPORT row in the price map), the job must buy off THAT — zero
+    # _good_markets sweeps (a GET per marketplace, the burstiest pattern on the
+    # fleet's one shared rate budget).
+    fleet, _, prices, watches = mods
+    game = FakeGateGame(credits=1_050_000, price=20_000,
+                        materials=[{"tradeSymbol": "FAB_MATS",
+                                    "required": 1280, "fulfilled": 0}])
+    _wire_gate(fleet, prices, watches, monkeypatch, game, tmp_path,
+               sources={}, clock=(0.0, 100.0),
+               price_map=[{"waypointSymbol": SRC,
+                           "tradeGoods": [{"symbol": "FAB_MATS", "type": "EXPORT"}]}])
+
+    res = asyncio.run(fleet.job_gate_supply(SHIP, GATE, deadline=50.0))
+
+    assert game.supplies == [("FAB_MATS", 26)]
+    assert game.scans == []                    # the cache answered — no live sweep at all
+    assert "1 gate-supply run" in res
+
+
+def test_gate_supply_delivers_leftover_cargo_before_shopping(mods, monkeypatch, tmp_path):
+    # Restart resilience: a cut window (or a failed gate leg) leaves BOUGHT materials
+    # in the hold. The next run must deliver them FIRST — even under gate_buffer where
+    # the budget gate holds all shopping — and must NEVER dump/sell them at a source
+    # (the money is already spent; delivery is the only non-lossy move).
+    fleet, _, prices, watches = mods
+    game = FakeGateGame(credits=900_000, price=20_000,
+                        materials=[{"tradeSymbol": "FAB_MATS",
+                                    "required": 1280, "fulfilled": 0}])
+    game.cargo["FAB_MATS"] = 12                # the prior window's stranded purchase
+    _wire_gate(fleet, prices, watches, monkeypatch, game, tmp_path,
+               sources={}, clock=(0.0, 100.0))
+
+    res = asyncio.run(fleet.job_gate_supply(SHIP, GATE, deadline=50.0))
+
+    assert game.supplies == [("FAB_MATS", 12)]
+    assert game.purchases == [] and game.scans == []
+    assert not any(p.endswith(("/sell", "/jettison")) for _, p in game.calls)
+    assert "1 gate-supply run" in res
+    assert watches.load_state()["last_deployment"] > 0    # a delivery IS a deployment
 
 
 # ── the one-hauler dispatch cap ─────────────────────────────────────────────────────

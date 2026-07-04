@@ -112,7 +112,9 @@ tripwires guard failure shapes that once went unnoticed — respond to them like
   operator.
 - **`st-idle-capital`** — credits sat above `idle_capital_floor` for the whole lookback with
   *no* ship purchase and *no* construction delivery (the 2.4M incident: reinvest silently
-  wedged). Diagnose from ground truth (`st_report` + the engine log): the `max_ships` cap
+  wedged). Banking toward the gate never trips this — the floor rises to `gate_buffer`
+  while the gate is under construction — so a trip means capital sat above even that.
+  Diagnose from ground truth (`st_report` + the engine log): the `max_ships` cap
   (raise it), a rung whose hull no in-system yard sells (the ladder logs "falling through" —
   usually fine, the next rung buys), or gate supply stalled on a missing source. Deploy the
   capital or state explicitly why holding cash is right — never just acknowledge.

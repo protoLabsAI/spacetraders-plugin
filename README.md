@@ -150,16 +150,22 @@ Surplus credits are **deployed, not hoarded** — and a watch trips if they ever
 - **The gate-supply rung**: when the home system's **jump gate is under construction** and
   credits clear `gate_buffer` (default 1M), **one spare hauler per window** (never the
   contract lead) buys the site's missing materials at in-system markets and delivers them
-  (`construction_supplied` on the bus). Spend is floored twice — never below
-  `max(reserve_floor, buy_buffer/2)` and never more than `max_spend_frac` of the treasury —
-  so gate spend can't starve trading. A material **no in-system market sells** is logged
-  once per window and skipped, never wedged on.
+  (`construction_supplied` on the bus). Sources come from the **cached price map** (the
+  probes' recorded market visits) with a live market sweep only as fallback, memoized per
+  window — gate supply never re-scans every market per trip. Spend is floored twice —
+  never below `max(reserve_floor, buy_buffer/2)` and never more than `max_spend_frac` of
+  the treasury — so gate spend can't starve trading. A material **no in-system market
+  sells** is logged once per window and skipped, never wedged on. Materials a cut window
+  left in the hold are **delivered first** next run — paid-for cargo is never dumped or
+  stranded by the budget gate.
 - **When it holds cash** (all deliberate): under the buffers, at `max_ships`, when no
   in-system yard sells *any* affordable rung, or when the gate needs only unsourceable
   goods. If that hold persists — credits above `idle_capital_floor` for the whole lookback
   with **no** ship purchase and **no** gate delivery — the **`st-idle-capital`** tripwire
   wakes the agent to retune (`max_ships`, `gate_buffer`) or to say explicitly why holding
-  is right.
+  is right. Banking toward the gate never trips it: while the gate is under construction
+  the idle floor **rises to `gate_buffer`** — saving the engine is about to spend is
+  deployment in progress, not idle capital.
 
 ## Events
 

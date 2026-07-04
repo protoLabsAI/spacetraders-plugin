@@ -64,7 +64,8 @@ KNOBS = (
                  "jump-gate build (one hauler/window, floors respected); raise to hold more cash")
     .define("idle_capital_floor", 625_000, lo=0,
             help="st-idle-capital trips when credits sit above this for the whole lookback with "
-                 "no deployment (default: reserve_floor 25k + 600k — capital that SHOULD be working)")
+                 "no deployment (default: reserve_floor 25k + 600k — capital that SHOULD be "
+                 "working); rises to gate_buffer while the home gate is under construction")
     .define("strategist_cadence_min", 1440, lo=15,
             help="OODA tick cadence target (min) — daily by default; the strategist steers slowly")
     .define("lesson_every", 4, lo=0,
