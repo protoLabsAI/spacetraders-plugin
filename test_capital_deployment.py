@@ -754,6 +754,35 @@ def test_gate_buy_without_delivery_does_not_step_the_mark(mods, monkeypatch, tmp
     assert watches.load_state()["high_water"] == 1_200_000   # mark UNTOUCHED — no consumption
 
 
+def test_gate_delivery_reconcile_reads_the_durable_price_window(mods, monkeypatch, tmp_path):
+    # Blocker 2 (the VERIFIED false trip): a gate SOURCE is visited only for gate runs, so
+    # its price row is routinely >1h old at delivery. The delivery reconcile must read the
+    # DURABLE 1-day window (the drawdown verifier's window), NOT price_map's 1h DEFAULT — the
+    # 1h lookup found nothing and reconciled by 0, so the mark never stepped and the licensed
+    # gate spend false-tripped st-drawdown on the next poll. Here the map is EMPTY at ≤1h and
+    # only carries the source in the durable window; the source itself comes from the live
+    # sweep so buying still works.
+    fleet, _, prices, watches = mods
+    game = FakeGateGame(credits=1_050_000, price=20_000,
+                        materials=[{"tradeSymbol": "FAB_MATS",
+                                    "required": 1280, "fulfilled": 0}])
+    _wire_gate(fleet, prices, watches, monkeypatch, game, tmp_path,
+               sources={"FAB_MATS": [SRC]}, clock=(0.0, 100.0))
+    seeded = [{"waypointSymbol": SRC,
+               "tradeGoods": [{"symbol": "FAB_MATS", "type": "EXPORT",
+                               "purchasePrice": 20_000}]}]
+    monkeypatch.setattr(prices, "price_map",
+                        lambda system, max_age=3600.0: [] if max_age <= 3600 else list(seeded))
+    watches.save_state({"high_water": 1_200_000})
+
+    asyncio.run(fleet.job_gate_supply(SHIP, GATE, deadline=50.0))
+
+    assert game.supplies == [("FAB_MATS", 26)]
+    # The durable window supplied the 20k basis — a 1h-only lookup would have reconciled by 0
+    # and left the mark at 1.2M, deterministically tripping on this licensed spend.
+    assert watches.load_state()["high_water"] == 1_200_000 - 520_000
+
+
 def test_ship_buy_reconciles_the_drawdown_mark(mods, monkeypatch, tmp_path):
     # A hull purchase is deployment too — without reconciliation the same-window
     # ship-buy + gate-spend norm crosses the drawdown line even faster.
@@ -1400,3 +1429,35 @@ def test_st_supply_construction_with_no_known_price_still_stamps(mods, monkeypat
     st = watches.load_state()
     assert st["last_deployment"] > 0
     assert st["high_water"] == 2_400_000               # untouched — no price, no step
+
+
+def test_st_supply_construction_reconcile_reads_the_durable_window(mods, monkeypatch,
+                                                                   tmp_path):
+    # Blocker 2, manual path (identical lookup to the engine rung): a gate source gone >1h
+    # stale must still supply the reconcile basis. The old lookup read price_map's 1h DEFAULT,
+    # so a stale source reconciled by 0 and the licensed spend false-tripped st-drawdown; the
+    # durable 1-day window fixes it. Map is EMPTY at ≤1h, source only in the durable window.
+    fleet, _, prices, watches = mods
+    tools = importlib.import_module(fleet.__name__.rsplit(".", 1)[0] + ".tools")
+    monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "wstate.json")
+    seeded = [{"waypointSymbol": SRC,
+               "tradeGoods": [{"symbol": "FAB_MATS", "type": "EXPORT",
+                               "purchasePrice": 20_000}]}]
+    monkeypatch.setattr(prices, "price_map",
+                        lambda system, max_age=3600.0: [] if max_age <= 3600 else list(seeded))
+    watches.save_state({"high_water": 2_400_000})
+
+    async def call(method, path, **kw):
+        if path.endswith("/dock"):
+            return {}
+        if path.endswith("/construction/supply"):
+            return {"construction": {"materials": [
+                {"tradeSymbol": "FAB_MATS", "required": 1280, "fulfilled": 626}]}}
+        raise AssertionError(f"unexpected call {method} {path}")
+    monkeypatch.setattr(tools, "call", call)
+
+    asyncio.run(tools.st_supply_construction.ainvoke(
+        {"ship": SHIP, "waypoint": GATE, "good": "FAB_MATS", "units": 26}))
+
+    # durable window supplied the 20k basis — a 1h-only lookup would have left the mark at 2.4M
+    assert watches.load_state()["high_water"] == 2_400_000 - 26 * 20_000
