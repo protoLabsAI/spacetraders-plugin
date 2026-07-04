@@ -134,6 +134,56 @@ export→import route refills forever. So `best_route` ranks by **margin × trad
 (per-cycle throughput), not raw spread: a 10% route moving 60 units beats a 50% one capped
 at 5. Cross-market `EXCHANGE` spreads are only a fallback when no export→import pair exists.
 
+**Time-aware lane scoring (v2.7):** the fleet's real budget is *ship-time*, so when the
+engine knows a route's endpoint coordinates (the window-open marketplace scan carries
+them) the score becomes **net profit per second**: `net = margin × volume − fuel` over
+`travel + stop overhead`, with a first-order CRUISE model (fuel ≈ distance;
+travel ≈ distance × 25 / nominal hauler speed 30; 15 s fixed overhead per stop — the
+constants are documented in `analysis.py`). A fat lane 400 units out no longer starves
+credits/hr while a thinner lane 10 units away compounds six times as often. Any route
+with an unmapped endpoint — and every caller that passes no coordinates — keeps the
+time-blind margin × volume score, so nothing regresses where coordinates are unknown.
+
+### Research-round upgrades (v2.7) — ride-along, rotation, surveys
+
+Three engine upgrades from the operator's external deep-research synthesis:
+
+- **Contract ride-along** — contracts pay for the trip, so an empty corner of the hold
+  is margin left on the table. After the contract units are aboard (never before — the
+  contract's own load is never squeezed) and before the buy market is departed, spare
+  room carries a good the **current market exports** that the **delivery stop imports**
+  (or a market a trivial, coordinate-proven hop from it), picked at the best margin at
+  or above `min_margin` and bounded by every existing buy guard (`max_spend_frac`,
+  `reserve_floor` as a hard per-chunk floor, never above the confirmed resale). It's
+  sold right after the delivery lands. Strictly opportunistic: **any** ride-along
+  failure — no pick, a dead price store, a refused buy, an unreachable sink — degrades
+  to the plain contract flow; it can never block, delay, or fail the contract leg.
+- **Proactive route rotation** (`route_rotate_cycles`, default 4, `0` = off) — repeated
+  deliveries walk a sink up the supply tiers, so waiting for the margin to collapse
+  (the strike hysteresis) means the last windows on a lane are the worst ones. The plan
+  now counts each hauler's **consecutive profitable windows on one route** and, at the
+  threshold, prefers swapping it onto the best unused fresh route — same no-steal rules
+  as any assignment (never a route another hauler holds or carries in), counter reset on
+  the swap. With no alternative the hauler **keeps its lane** — rotation never idles a
+  profitable ship, it just fires the first window an alternative appears.
+- **Survey-fed mining** — when a hull on the rock carries a `MOUNT_SURVEYOR_*` (the
+  command frigate does), it charts the asteroid once per fill cycle and **every miner on
+  that rock extracts against the best cached survey** (largest deposit signature),
+  typically a 2–3× value lift over blind extraction. Surveys expire and exhaust
+  server-side: a survey-shaped rejection drops the dead chart and the same swing falls
+  back to a plain extract — survey trouble never costs a window. No free surveyor hull
+  (it may be on contract duty) ⇒ plain extraction, exactly as before.
+
+Alongside these, the **extract-409 retry**: a rejected extract/siphon that is the
+cooldown-skew shape (`[4000]`/HTTP 409 — the server's cooldown clock and ours disagree
+by a hair; five windows died to it in one live night) re-reads the ship's cooldown,
+waits it out, and retries **once**. A second consecutive rejection — or any other
+rejection class (wrong waypoint, no mount) — stays terminal, so the bail-on-reject guard
+that stops budget-burning extract spam is not weakened. The v2.7 research round also
+corrected the reinvest **price book** to observed yard prices (probe ≈ 28k, light hauler
+≈ 393k) so affordability gates stop delaying compounding past the point the treasury can
+actually pay.
+
 ### Capital deployment (v2.5) — the ladder, the gate rung, and when it holds cash
 
 Surplus credits are **deployed, not hoarded** — and a watch trips if they ever sit idle:

@@ -915,9 +915,12 @@ async def st_trade_routes(system: str, limit: int = 8) -> str:
         routes.append(f"  {good}: buy @ {exporters[good][0]} → sell @ {importers[good][0]}")
     if not routes:
         return f"No export→import arbitrage routes found in {system}."
-    # Price-ranked best, where live prices exist (a ship has visited the market).
+    # Price-ranked best, where live prices exist (a ship has visited the market). The
+    # waypoint scan carries coordinates, so the ranking is time-aware (net-per-second —
+    # see analysis._lane_score) exactly like the engine's own dispatch ranking.
     from .analysis import best_route
-    best = best_route(markets)
+    best = best_route(markets, coords={w["symbol"]: (w["x"], w["y"]) for w in wps
+                                       if w.get("x") is not None and w.get("y") is not None})
     head = (f"💰 Best route: {best['good']} buy @ {best['buy_at']} → sell @ "
             f"{best['sell_at']} (+{best['profit_per_unit']:,}/unit × {best.get('volume', '?')} vol, "
             f"{best.get('kind', '?')})\n" if best else "")

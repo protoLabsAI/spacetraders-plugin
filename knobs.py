@@ -69,6 +69,10 @@ KNOBS = (
     .define("mining", True, help="mining-capable hulls mine (off = every hold trades)")
     .define("route_strikes", 2, lo=1,
             help="windows a hauler holds a route after it drops out of the fresh ranking")
+    .define("route_rotate_cycles", 4, lo=0,
+            help="consecutive profitable windows a hauler holds ONE route before the plan "
+                 "prefers rotating it onto the best unused fresh route (pre-empts the "
+                 "saturation cliff instead of waiting for strikes); 0 = never rotate")
     .define("contract_strikeouts", 2, lo=1,
             help="struck-out contract windows (nothing fulfilled) before the lead is demoted to trade")
     .define("contract_cooldown", 4, lo=1,

@@ -34,6 +34,14 @@ from .knobs import (  # noqa: F401
 # rather than re-hardcoding the literal (keeps job_trade's message and its readers in sync).
 _TRADE_OK = "traded"
 
+# Waypoint → (x, y), refreshed from the window-open marketplace scan (coordinates are
+# static within a reset). Feeds analysis.rank_routes' time-aware lane scoring and the
+# ride-along picker's nearby-sink check WITHOUT threading coords through every loop
+# signature — the ranker itself stays pure (the map is an argument there; this cache is
+# just the engine-side plumbing). Missing entries only mean that route/sink falls back
+# to the time-blind score / delivery-stop-only sinks, never an error.
+_WP_COORDS: dict = {}
+
 
 async def _ship(sym: str) -> dict:
     return await C.call("GET", f"/my/ships/{sym}")
@@ -251,8 +259,73 @@ async def _dump_except(sym: str, keep: str, *, log=None) -> None:
 # ── jobs ─────────────────────────────────────────────────────────────────────
 
 
+async def _ride_along_load(sym: str, deliver_wp: str, exclude: str, *, log=None) -> dict | None:
+    """Fill the hold's SPARE room with a ride-along good before a contract leg departs:
+    something THIS market exports that the delivery stop (or a market a trivial hop from
+    it) imports — the trip is already paid for, so an empty corner of the hold is margin
+    left on the table (analysis.ride_along_pick; v2.7 research round). Bounded by every
+    existing buy guard: max_price = the confirmed resale (never a loss leg), the
+    max_spend_frac working-capital cap inside ``_buy``, and reserve_floor as the hard
+    per-chunk cash floor. ``exclude`` is the CONTRACT good — extra units of it would
+    blend into the delivery count. Best-effort BY CONTRACT (in both senses): any failure
+    returns None and the contract flow proceeds exactly as if this feature didn't exist —
+    the ride-along must never block, delay, or fail the contract leg."""
+    try:
+        s = await _ship(sym)
+        room = s["cargo"]["capacity"] - s["cargo"]["units"]
+        if room <= 0:
+            return None
+        wp = s["nav"]["waypointSymbol"]
+        system = T._system_of(wp)
+        from . import prices as _P
+        from .analysis import ride_along_pick
+        m = await C.call("GET", f"/systems/{system}/waypoints/{wp}/market")
+        pick = ride_along_pick(
+            m.get("tradeGoods") or [],
+            _P.price_map(system, max_age=KNOBS.get("route_max_age") or 900.0),
+            deliver_wp, min_margin=KNOBS.get("min_margin") or 1, exclude=exclude,
+            coords=_WP_COORDS or None)
+        if not pick:
+            return None
+        prior = await _held(sym, pick["good"])
+        await _buy(sym, pick["good"], prior + room, max_price=pick["sell_price"],
+                   floor=KNOBS.get("reserve_floor") or 0, log=log)
+        if await _held(sym, pick["good"]) <= prior:
+            return None                      # guards said no — plain contract flow
+        if log:
+            log(f"{sym}: ride-along {pick['good']} → {pick['sell_at']} "
+                f"(+{pick['margin']}/unit alongside the contract leg)")
+        return pick
+    except Exception as e:  # noqa: BLE001 — opportunistic: degrade to the plain contract flow
+        if log:
+            log(f"{sym}: ride-along skipped ({e})")
+        return None
+
+
+async def _ride_along_sell(sym: str, ride: dict, *, log=None) -> None:
+    """Realize the ride-along AFTER the contract delivery landed (never before — the
+    contract leg owns the schedule). Best-effort like the load: an unreachable or
+    refusing sink just leaves the cargo aboard for the next buy stop's ``_dump_except``
+    to realize — never a wedge, never a jettison."""
+    try:
+        held = await _held(sym, ride["good"])
+        if held <= 0:
+            return
+        at = (await _ship(sym))["nav"]["waypointSymbol"]
+        if at != ride["sell_at"] and not await travel_to(sym, ride["sell_at"], log=log):
+            return
+        await C.call("POST", f"/my/ships/{sym}/dock")
+        await _sell(sym, ride["good"], held, log=log)
+    except Exception as e:  # noqa: BLE001 — the ride-along must never fail the contract job
+        if log:
+            log(f"{sym}: ride-along sell skipped ({e})")
+
+
 async def job_contract(sym: str, contract_id: str, *, log=None) -> str:
-    """Work a procurement contract end to end: accept → buy → deliver → fulfill."""
+    """Work a procurement contract end to end: accept → buy → deliver → fulfill.
+    Spare hold room on the buy→deliver leg carries a RIDE-ALONG good when one clears
+    the margin/space/budget guards (v2.7) — sold after each delivery, and any
+    ride-along failure silently degrades to the plain contract flow."""
     cs = await C.call("GET", "/my/contracts")
     ct = next((x for x in cs if x["id"] == contract_id), None)
     if not ct:
@@ -271,6 +344,7 @@ async def job_contract(sym: str, contract_id: str, *, log=None) -> str:
     pay = ct["terms"].get("payment", {})
     pay_per_unit = (pay.get("onAccepted", 0) + pay.get("onFulfilled", 0)) / max(req, 1)
     cap = (await _ship(sym))["cargo"]["capacity"]
+    ride = None   # this leg's ride-along pick (loaded at the buy stop, sold post-delivery)
     while True:
         cs = await C.call("GET", "/my/contracts")
         ct = next(x for x in cs if x["id"] == contract_id)
@@ -288,6 +362,9 @@ async def job_contract(sym: str, contract_id: str, *, log=None) -> str:
             if await _held(sym, good) == 0:
                 return (f"skipped {good} contract at {done}/{req}: buy price exceeds the "
                         f"{pay_per_unit:.0f}/unit the contract pays (would lose money)")
+            # Spare room rides along (best-effort; guards inside) — AFTER the contract
+            # good is aboard, so the contract's own load is never squeezed.
+            ride = await _ride_along_load(sym, deliver_wp, good, log=log)
         # Deliver: NEVER dock+deliver unless we actually reached the destination —
         # otherwise the API rejects it ([4510] not at delivery waypoint) and the loop
         # spins on the error (the recurring K93→J66 stall).
@@ -299,6 +376,9 @@ async def job_contract(sym: str, contract_id: str, *, log=None) -> str:
                      json={"shipSymbol": sym, "tradeSymbol": good, "units": u})
         if log:
             log(f"{sym}: delivered {u}×{good}")
+        if ride:                              # contract leg done — NOW realize the ride-along
+            await _ride_along_sell(sym, ride, log=log)
+            ride = None
     r = await C.call("POST", f"/my/contracts/{contract_id}/fulfill")
     return f"fulfilled {contract_id} ({req} {good}); credits {r['agent']['credits']:,}"
 
@@ -724,6 +804,102 @@ async def _sell_stop(sym: str, market: str, *, allow_reroute: bool, buyers: dict
     return earned + extra, new_market, ok, spent
 
 
+# ── survey-fed mining (v2.7) ─────────────────────────────────────────────────────────────
+# Surveyed extracts pull from the survey's deposit signature (typically a 2–3× value lift
+# over blind extraction), so when a hull on the rock carries a MOUNT_SURVEYOR_* it charts
+# the asteroid once per fill cycle and EVERY miner on that rock extracts against the best
+# cached survey. The cache is per-ASTEROID, module-level: surveys are per-rock server
+# objects, not per-ship, so one frigate's chart feeds the whole dig. Surveys expire and
+# exhaust server-side — every survey-shaped failure degrades to a plain extract (the
+# fall-back doctrine everywhere in this engine), never a bail; and a fleet whose surveyor
+# hull isn't free (it may be the contract lead) just mines plain, exactly as before.
+_ASTEROID_SURVEYS: dict[str, list] = {}   # asteroid → cached survey objects (API shape)
+_SURVEY_SIZE = {"SMALL": 0, "MODERATE": 1, "LARGE": 2}
+
+
+def _survey_fresh(sv: dict) -> bool:
+    """True while a survey's ``expiration`` is in the future. Unknown/unparseable dates
+    count as fresh — the API is the real arbiter, and a spent survey costs only one
+    rejected extract that immediately falls back to plain. Pure — host-free testable."""
+    exp = (sv or {}).get("expiration")
+    if not exp:
+        return True
+    try:
+        from datetime import datetime, timezone
+        return datetime.fromisoformat(exp.replace("Z", "+00:00")) > datetime.now(timezone.utc)
+    except ValueError:
+        return True
+
+
+def _best_survey(asteroid: str) -> dict | None:
+    """The best still-fresh cached survey for ``asteroid`` (largest deposit size wins),
+    pruning expired ones on the way. None ⇒ mine plain."""
+    fresh = [sv for sv in _ASTEROID_SURVEYS.get(asteroid) or [] if _survey_fresh(sv)]
+    _ASTEROID_SURVEYS[asteroid] = fresh
+    if not fresh:
+        return None
+    return max(fresh, key=lambda sv: _SURVEY_SIZE.get(sv.get("size"), 0))
+
+
+def _drop_survey(asteroid: str, sv: dict) -> None:
+    """Discard one survey the API rejected (expired/exhausted) so no extract replays it."""
+    _ASTEROID_SURVEYS[asteroid] = [x for x in _ASTEROID_SURVEYS.get(asteroid) or []
+                                   if x is not sv]
+
+
+async def _refresh_surveys(sym: str, asteroid: str, *, log=None) -> None:
+    """Chart the rock when the cache holds no fresh survey (called once per fill cycle —
+    a still-valid chart is never re-burned: the survey shares the extract cooldown, so a
+    redundant one costs a mining swing). Best-effort: any failure logs and leaves plain
+    extraction untouched — a survey is an optimizer, never a gate."""
+    if _best_survey(asteroid) is not None:
+        return
+    try:
+        await _wait_cooldown(sym)              # survey and extract share the one cooldown
+        d = await C.call("POST", f"/my/ships/{sym}/survey")
+        _ASTEROID_SURVEYS[asteroid] = list(d.get("surveys") or [])
+        if log:
+            log(f"{sym}: surveyed {asteroid} — {len(_ASTEROID_SURVEYS[asteroid])} site(s) "
+                f"charted for the diggers")
+    except C.SpaceTradersError as e:
+        if log:
+            log(f"{sym}: survey failed at {asteroid} ({e}) — mining plain this cycle")
+
+
+async def _extract_once(sym: str, asteroid: str) -> str:
+    """One extract swing — survey-targeted when a fresh chart for this rock is cached,
+    plain otherwise. Returns the same string shape ``st_extract`` does (``Error: …`` on a
+    rejection) so the loop's terminal guard reads both paths identically. A survey-shaped
+    rejection (expired/exhausted server-side — the API says which by naming the survey)
+    drops the dead chart and falls back to a PLAIN extract in the same swing: survey
+    trouble must never cost a mining window."""
+    sv = _best_survey(asteroid)
+    if sv is not None:
+        try:
+            d = await C.call("POST", f"/my/ships/{sym}/extract", json={"survey": sv})
+            y = d.get("extraction", {}).get("yield", {})
+            return (f"{sym} extracted {y.get('units', '?')}×{y.get('symbol', '?')} "
+                    f"(survey-targeted)")
+        except C.SpaceTradersError as e:
+            if "survey" in str(e).lower():     # spent chart — same fallback as st_extract's
+                _drop_survey(asteroid, sv)
+            else:
+                return f"Error: {e}"
+    return await T.st_extract.ainvoke({"ship": sym})
+
+
+def _is_cooldown_conflict(out: str) -> bool:
+    """True iff a rejected extract/siphon is the 409 cooldown-skew shape — the server's
+    cooldown clock and ours disagree by a hair ([4000] "ship … is on cooldown", or a bare
+    HTTP 409 with no envelope). LIVE: five of these in one night, each one tripping the
+    bail-on-reject guard and killing the miner's whole window over a seconds-wide skew.
+    That guard exists for TERMINAL rejections (no mount / not an asteroid — the J58 spam),
+    so only this one transient class earns a bounded retry; every other rejection stays
+    terminal. Pure — host-free testable."""
+    t = out or ""
+    return "[4000]" in t or "HTTP 409" in t or "on cooldown" in t.lower()
+
+
 async def _mining_loop(sym: str, deadline: float, asteroid: str, market: str, *, log=None) -> str:
     """A mining ship: fill the hold at an asteroid, sell at a market, repeat.
 
@@ -742,10 +918,12 @@ async def _mining_loop(sym: str, deadline: float, asteroid: str, market: str, *,
     (or one whose data can't be read) produces sell stops that neither earn nor shrink the
     hold — three straight of those end the window, haul kept, instead of replaying rejected
     sells until the deadline (the CE5C shape with the refusal check passed)."""
-    if not R.can_mine(await _ship(sym)):
+    me = await _ship(sym)
+    if not R.can_mine(me):
         if log:
             log(f"{sym}: no mining mount — can't mine (pin a mining-capable ship instead)")
         return f"{sym} has no mining laser — skipped mining"
+    surveyor = R.can_survey(me)   # a MOUNT_SURVEYOR_* hull charts its rock for every digger
     runs, earned, stalls = 0, 0, 0
     rerouted = False   # one sell-reroute per window — bounded recovery, not a wander
     buyers: dict = {}  # good → in-system seller wps: the window's buyer-scan proof cache
@@ -755,16 +933,32 @@ async def _mining_loop(sym: str, deadline: float, asteroid: str, market: str, *,
                 log(f"{sym}: couldn't reach asteroid {asteroid} — skipping mining this window")
             return f"could not reach {asteroid} — no mining"
         await C.call("POST", f"/my/ships/{sym}/orbit")
+        if surveyor:
+            # Once per fill cycle: refresh the shared per-asteroid chart if none is fresh.
+            # Best-effort — a failed survey mines plain; a fleet with no free surveyor
+            # (the frigate may be on contract duty) never reaches here at all.
+            await _refresh_surveys(sym, asteroid, log=log)
         cap = (await _ship(sym))["cargo"]["capacity"]
+        conflicted = False   # one 409 (cooldown-skew) retry per streak — see _is_cooldown_conflict
         while (await _ship(sym))["cargo"]["units"] < cap and _now() < deadline:
             await _wait_cooldown(sym)
-            out = await T.st_extract.ainvoke({"ship": sym})
+            out = await _extract_once(sym, asteroid)
             if "Error" in out:
+                if _is_cooldown_conflict(out) and not conflicted:
+                    # Cooldown skew (LIVE: 5 windows killed in one night): re-read the
+                    # ship's cooldown, wait it out, and retry ONCE. A second consecutive
+                    # rejection — 409 or otherwise — is terminal below.
+                    conflicted = True
+                    if log:
+                        log(f"{sym}: extract hit cooldown skew (409) — waiting it out, one retry")
+                    await _wait_cooldown(sym)
+                    continue
                 # The API rejected the extract (not an asteroid / no mount / etc.) — terminal,
                 # not transient: stop instead of retrying it every cooldown and burning budget.
                 if log:
                     log(f"{sym}: extract rejected ({out.strip()[:60]}) — stopping mining")
                 return f"{sym} can't extract at {asteroid}: {out.strip()[:80]}"
+            conflicted = False
         if not await travel_to(sym, market, log=log):
             # Never sell (or recover) without REACHING the marketplace: docked at the
             # rock every sell is a 400 and the pre-check can't read a market, so the
@@ -827,13 +1021,21 @@ async def _siphon_loop(sym: str, deadline: float, giant: str, market: str, *, lo
             return f"could not reach {giant} — no siphon"
         await C.call("POST", f"/my/ships/{sym}/orbit")
         cap = (await _ship(sym))["cargo"]["capacity"]
+        conflicted = False   # one 409 (cooldown-skew) retry per streak — same as the mining loop
         while (await _ship(sym))["cargo"]["units"] < cap and _now() < deadline:
             await _wait_cooldown(sym)
             out = await T.st_siphon.ainvoke({"ship": sym})
             if "Error" in out:
+                if _is_cooldown_conflict(out) and not conflicted:
+                    conflicted = True
+                    if log:
+                        log(f"{sym}: siphon hit cooldown skew (409) — waiting it out, one retry")
+                    await _wait_cooldown(sym)
+                    continue
                 if log:
                     log(f"{sym}: siphon rejected ({out.strip()[:60]}) — stopping siphon")
                 return f"{sym} can't siphon at {giant}: {out.strip()[:80]}"
+            conflicted = False
         if not await travel_to(sym, market, log=log):
             # Same guard as the mining loop: no marketplace reached ⇒ no sell, no
             # recovery, no jettison — the haul is kept and the window ends cleanly.
@@ -894,10 +1096,13 @@ async def _ranked_routes(system: str, market_wps: list) -> list:
             prices.record_market(system, wp, m["tradeGoods"])
     # Rank ONLY over FRESH prices (route_max_age) — a stale leg is not a live route. Prices
     # drift fast (the strategist watched a +3,086/unit margin collapse to +81 within windows),
-    # so dispatch a hauler only on a freshly-confirmed export→import pair.
+    # so dispatch a hauler only on a freshly-confirmed export→import pair. Coordinates
+    # (window-open waypoint scan → _WP_COORDS) make the score time-aware net-per-second;
+    # any unmapped endpoint falls back to the time-blind score per route.
     ranked = rank_routes(prices.price_map(system, max_age=KNOBS.get("route_max_age")),
                          min_margin=KNOBS.get("min_margin"),
-                         sink_supply_cutoff=KNOBS.get("sink_supply_cutoff"))
+                         sink_supply_cutoff=KNOBS.get("sink_supply_cutoff"),
+                         coords=_WP_COORDS or None)
     if ranked:
         top = ranked[0]
         await routes.remember_route(system, top["good"], top["buy_at"], top["sell_at"],
@@ -984,8 +1189,12 @@ async def _contract_then_trade(sym: str, deadline: float, claimed: set, lock, sy
     return res
 
 
-# Conservative ship-cost estimates (cr) — for the reserve-floor guard before a reinvest buy.
-_SHIP_COST = {"SHIP_PROBE": 40_000, "SHIP_LIGHT_HAULER": 450_000, "SHIP_HEAVY_FREIGHTER": 1_500_000}
+# Ship-cost estimates (cr) — affordability gates before a reinvest buy (the purchase itself
+# always pays the yard's LIVE price). v2.7 research round corrected the price book to the
+# observed typical yard prices — probe ≈28k, light hauler ≈393k — the old conservative rows
+# (40k/450k) made every rung wait a window-plus of earnings past the point the treasury
+# could actually afford the hull (compounding delayed for nothing).
+_SHIP_COST = {"SHIP_PROBE": 28_000, "SHIP_LIGHT_HAULER": 393_000, "SHIP_HEAVY_FREIGHTER": 1_500_000}
 _LONG_RANGE_FUEL = 1500   # a hull with this fuel cap can reach far contracts/routes a hauler can't
 
 
@@ -1797,6 +2006,11 @@ async def autopilot(minutes: float, *, log=None) -> dict:
         wps = await C.call("GET", f"/systems/{system}/waypoints",
                            params={"traits": "MARKETPLACE", "limit": 20})
         market_wps = [w["symbol"] for w in wps]
+        # The scan already carries every marketplace's coordinates — cache them so the
+        # route ranking is time-aware (net-per-second) and the ride-along picker can
+        # prove a sink is a trivial hop from a delivery stop. Static within a reset.
+        _WP_COORDS.update({w["symbol"]: (w["x"], w["y"]) for w in wps
+                           if w.get("x") is not None and w.get("y") is not None})
 
     # Growth engine (zero-to-million): reinvest profit first, then assign by role
     # (roles.assign_roles — classified by CAPABILITY, not just "has a hold"):
@@ -1828,7 +2042,8 @@ async def autopilot(minutes: float, *, log=None) -> dict:
         ranked = await _ranked_routes(system, market_wps)
         pl = _plan.reconcile(_plan.load(), role, ranked, route_strikes=KNOBS.get("route_strikes"),
                              contract_strikeouts=KNOBS.get("contract_strikeouts"),
-                             contract_cooldown=KNOBS.get("contract_cooldown"))
+                             contract_cooldown=KNOBS.get("contract_cooldown"),
+                             route_rotate_cycles=KNOBS.get("route_rotate_cycles"))
         _plan.save(pl)
         _pa = pl["ships"]
     # Probes: STATION the active route's endpoints (stable plan), the rest round-robin SCOUT the

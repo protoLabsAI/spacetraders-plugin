@@ -721,8 +721,9 @@ def test_ship_buy_reconciles_the_drawdown_mark(mods, monkeypatch, tmp_path):
     asyncio.run(fleet._maybe_reinvest(list(FLEET_4), SYSTEM))
 
     assert game.purchases == ["SHIP_LIGHT_HAULER"]
-    # no receipt in the yard response → the conservative book estimate steps the mark
-    assert watches.load_state()["high_water"] == 1_000_000 - 450_000
+    # no receipt in the yard response → the book estimate steps the mark (v2.7 price
+    # book: a light hauler's typical yard price is ~393k)
+    assert watches.load_state()["high_water"] == 1_000_000 - 393_000
 
 
 def test_ship_buy_reconciles_from_the_receipt_not_the_book_estimate(mods, monkeypatch,
@@ -742,7 +743,7 @@ def test_ship_buy_reconciles_from_the_receipt_not_the_book_estimate(mods, monkey
     asyncio.run(fleet._maybe_reinvest(list(FLEET_4), SYSTEM))
 
     assert game.purchases == ["SHIP_LIGHT_HAULER"]
-    # the REAL price stepped the mark — not the 450k book estimate
+    # the REAL price stepped the mark — not the 393k book estimate
     assert watches.load_state()["high_water"] == 1_000_000 - 520_000
 
 
