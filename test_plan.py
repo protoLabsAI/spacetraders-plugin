@@ -142,6 +142,43 @@ def test_rotation_never_steals_and_never_idles():
     assert pl2["ships"]["H1"]["route"] == R3
 
 
+def test_rotation_rests_the_vacated_lane_instead_of_reshuffling():
+    # THE deploy steady state: haulers assigned in the same window advance route_cycles
+    # in lockstep, so at every threshold window they ALL rotate together. The vacated
+    # lane must REST this window — freeing it mid-reconcile handed the just-saturated
+    # R1 straight to H2 (zero breather, both haulers churning position, recurring every
+    # threshold window as a fleet-wide reshuffle).
+    R3 = _route("GOLD", "E", "F")
+    prev = {"ships": {"H1": {"role": "trade", "route": R1, "station": None,
+                             "strikes": 0, "since": 9, "route_cycles": 3},
+                      "H2": {"role": "trade", "route": R2, "station": None,
+                             "strikes": 0, "since": 9, "route_cycles": 3}}}
+    part = _partition(traders=["LEAD", "H1", "H2"])
+    pl = plan.reconcile(prev, part, [R1, R2, R3], route_rotate_cycles=4)
+    assert pl["ships"]["H1"]["route"] == R3                # rotated onto the spare lane
+    assert pl["ships"]["H2"]["route"] == R2                # kept — NOT the vacated R1
+    held = {a["route"]["good"] for a in pl["ships"].values() if a.get("route")}
+    assert "FUEL" not in held                              # R1 rests this window
+    # NEXT reconcile nobody carries R1 in, so it re-enters the pool: H2 (still over the
+    # threshold) rotates onto it after exactly one breather window — and the staggered
+    # pickup has desynced the two counters, breaking the lockstep for good.
+    pl2 = plan.reconcile(pl, part, [R1, R2, R3], route_rotate_cycles=4)
+    assert pl2["ships"]["H2"]["route"] == R1
+    assert pl2["ships"]["H1"]["route"] == R3               # under threshold — undisturbed
+
+
+def test_fresh_pick_never_grabs_a_lane_vacated_by_rotation_this_window():
+    # The else-branch has the same hole as the alt scan: a routeless hauler processed
+    # after the rotation must not re-man the lane it just vacated.
+    R3 = _route("GOLD", "E", "F")
+    prev = {"ships": {"H1": {"role": "trade", "route": R1, "station": None,
+                             "strikes": 0, "since": 9, "route_cycles": 3}}}
+    pl = plan.reconcile(prev, _partition(traders=["LEAD", "H1", "H3"]),
+                        [R1, R2, R3], route_rotate_cycles=4)
+    assert pl["ships"]["H1"]["route"] == R2                # best free alt at the threshold
+    assert pl["ships"]["H3"]["route"] == R3                # fresh pick skips the vacated R1
+
+
 def test_rotation_knob_zero_disables():
     prev = {"ships": {"H1": {"role": "trade", "route": R1, "station": None,
                              "strikes": 0, "since": 20, "route_cycles": 19}}}

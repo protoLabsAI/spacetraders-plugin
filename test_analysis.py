@@ -132,16 +132,42 @@ def test_time_aware_scoring_prefers_the_near_lane_over_a_fatter_far_one():
     assert analysis.rank_routes(markets, min_margin=1, coords=coords)[0]["good"] == "FUEL"
 
 
-def test_time_blind_fallback_without_coords_and_per_unmapped_route():
+def test_time_blind_fallback_only_when_the_whole_ranking_is_time_blind():
     markets = [
         _mkt("A", [_good("IRON_ORE", "EXPORT", purchase=10, vol=60)]),
         _mkt("B", [_good("IRON_ORE", "IMPORT", sell=50, supply="SCARCE")]),
     ]
     # no coords at all → the exact pre-v2.7 score (margin × buy-leg volume)
     assert analysis.rank_routes(markets, min_margin=1)[0]["score"] == 40 * 60
-    # a route with an UNMAPPED endpoint falls back per-route, never errors
+    # WITH a map, an unmapped endpoint gets the pessimistic penalty-DISTANCE score, not
+    # the raw base: raw margin × volume is credits/VISIT while mapped routes score
+    # credits/SECOND, and mixing the units let any coord-unknown lane structurally
+    # dominate every mapped one (see test_unmapped_route_cannot_dominate below).
     partial = analysis.rank_routes(markets, min_margin=1, coords={"A": (0, 0)})[0]
-    assert partial["score"] == 40 * 60
+    d = analysis._UNMAPPED_DIST
+    expected = ((40 * 60 - d * analysis._FUEL_CR_PER_DIST)
+                / (d * 25.0 / analysis._NOMINAL_SPEED
+                   + analysis._ROUTE_STOPS * analysis._STOP_OVERHEAD_S))
+    assert abs(partial["score"] - expected) < 1e-9
+    # …and it never errors: the route stays ranked, just at unknown-distance pessimism.
+    assert partial["good"] == "IRON_ORE"
+
+
+def test_unmapped_route_cannot_dominate_a_mapped_ranking():
+    # The mixed-scale inversion: a mediocre lane recorded via an unmapped (e.g. page-2)
+    # market — 15 margin × 10 vol = 150 cr/visit — must NOT outrank a mapped lane worth
+    # 2400 cr/visit whose endpoints are 10 units apart. With the raw-base fallback the
+    # unmapped lane scored 150 against the mapped lane's ~62 cr/SECOND and took the top
+    # slot (and the haulers); commensurable scoring keeps the real winner on top.
+    markets = [
+        _mkt("A1", [_good("FUEL", "EXPORT", purchase=10, vol=60)]),
+        _mkt("B1", [_good("FUEL", "IMPORT", sell=50, supply="SCARCE")]),
+        _mkt("P2-EXP", [_good("IRON", "EXPORT", purchase=10, vol=10)]),
+        _mkt("P2-IMP", [_good("IRON", "IMPORT", sell=25, supply="SCARCE")]),
+    ]
+    coords = {"A1": (0, 0), "B1": (0, 10)}       # the IRON endpoints are unmapped
+    ranked = analysis.rank_routes(markets, min_margin=1, coords=coords)
+    assert [r["good"] for r in ranked] == ["FUEL", "IRON"]
 
 
 def test_exchange_fallback_is_time_aware_too():

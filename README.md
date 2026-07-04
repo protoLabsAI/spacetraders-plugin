@@ -140,9 +140,16 @@ them) the score becomes **net profit per second**: `net = margin × volume − f
 `travel + stop overhead`, with a first-order CRUISE model (fuel ≈ distance;
 travel ≈ distance × 25 / nominal hauler speed 30; 15 s fixed overhead per stop — the
 constants are documented in `analysis.py`). A fat lane 400 units out no longer starves
-credits/hr while a thinner lane 10 units away compounds six times as often. Any route
-with an unmapped endpoint — and every caller that passes no coordinates — keeps the
-time-blind margin × volume score, so nothing regresses where coordinates are unknown.
+credits/hr while a thinner lane 10 units away compounds six times as often. Every route
+in a time-aware ranking scores in the same unit: one with an unmapped endpoint is scored
+at a pessimistic nominal distance (400 units — an unproven endpoint can't claim to be
+near), **not** its raw margin × volume — raw is credits per *visit* while mapped routes
+score credits per *second*, and mixing the units would let any unknown-distance lane
+structurally outrank every mapped one. Callers that pass no coordinates at all keep the
+time-blind margin × volume ranking, so nothing regresses where the whole ranking is
+coordinate-free. The engine's window-open marketplace scan is **paginated** (the API caps
+a page at 20), so markets past page 1 get coordinates too instead of ranking as
+unknown-distance forever.
 
 ### Research-round upgrades (v2.7) — ride-along, rotation, surveys
 
@@ -165,7 +172,11 @@ Three engine upgrades from the operator's external deep-research synthesis:
   threshold, prefers swapping it onto the best unused fresh route — same no-steal rules
   as any assignment (never a route another hauler holds or carries in), counter reset on
   the swap. With no alternative the hauler **keeps its lane** — rotation never idles a
-  profitable ship, it just fires the first window an alternative appears.
+  profitable ship, it just fires the first window an alternative appears. A vacated lane
+  **rests for the remainder of the window** — no later hauler may pick it up until the
+  next reconcile — so the saturated sink actually gets its breather instead of rotation
+  degenerating into a synchronized fleet-wide reshuffle (haulers assigned together hit
+  the threshold together; the staggered pickup also desyncs their counters).
 - **Survey-fed mining** — when a hull on the rock carries a `MOUNT_SURVEYOR_*` (the
   command frigate does), it charts the asteroid once per fill cycle and **every miner on
   that rock extracts against the best cached survey** (largest deposit signature),

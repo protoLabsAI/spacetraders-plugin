@@ -43,25 +43,40 @@ def _supply_tier(supply) -> int:
 #     (_NOMINAL_SPEED, a light hauler's drive) since ranking is relative, not per-hull;
 #   * plus a fixed _STOP_OVERHEAD_S per stop (dock/undock/orbit + transaction pacing),
 #     _ROUTE_STOPS stops per leg (the buy end and the sell end).
-# Without coordinates for BOTH endpoints the score falls back to the time-blind
-# margin × volume — existing callers (and the price-map-only paths) rank exactly as before.
+# With no coordinate map at all the score falls back to the time-blind margin × volume —
+# existing callers (and the price-map-only paths) rank exactly as before.
 _NOMINAL_SPEED = 30.0     # nominal hauler engine speed (ION_DRIVE_II class)
 _STOP_OVERHEAD_S = 15.0   # fixed seconds per stop (dock/undock + market round trip)
 _ROUTE_STOPS = 2          # a lane has two ends — one stop overhead at each
 _FUEL_CR_PER_DIST = 1.0   # ≈ credits of CRUISE fuel per distance unit
+# Distance assumed for a route with a coordinate-UNKNOWN endpoint inside a time-aware
+# ranking. The trap this guards: raw margin × volume is credits per VISIT (thousands)
+# while the time-aware score is credits per SECOND (< ~100), so letting an unmapped
+# route keep its raw base in a mixed ranking made ANY coord-unknown lane structurally
+# dominate EVERY mapped one — the ranking systematically preferred unknown-distance
+# lanes, the exact inversion of the feature. Instead the unmapped route is scored AS IF
+# it were this far out: pessimistic, because an unproven endpoint can't claim to be
+# near (the same doctrine as ride_along_pick's coordinate-proven sinks), but finite —
+# a monster-throughput unmapped lane can still win, and the moment a probe maps the
+# endpoint the real distance takes over. Falling back to the raw time-blind base is
+# reserved for a WHOLE ranking without coordinates, where every score shares that unit.
+_UNMAPPED_DIST = 400.0    # ≈ a far cross-system lane (the fat-but-far case from research)
 
 
 def _lane_score(margin: int, volume: int, buy_wp: str, sell_wp: str,
                 coords: dict | None) -> float:
-    """One route's ranking key. Time-blind (margin × volume) when either endpoint has no
-    coordinates; net-per-second otherwise (see the model constants above). Pure."""
+    """One route's ranking key. Time-blind (margin × volume) when the ranking carries no
+    coordinate map at all; net-per-second for EVERY route otherwise — the real distance
+    when both endpoints are mapped, the pessimistic ``_UNMAPPED_DIST`` when either is
+    not, so all scores in one ranking share one unit (see the constants above). Pure."""
     base = margin * max(volume, 1)
     if not coords:
         return base
     b, s = coords.get(buy_wp), coords.get(sell_wp)
     if b is None or s is None:
-        return base
-    dist = ((b[0] - s[0]) ** 2 + (b[1] - s[1]) ** 2) ** 0.5
+        dist = _UNMAPPED_DIST
+    else:
+        dist = ((b[0] - s[0]) ** 2 + (b[1] - s[1]) ** 2) ** 0.5
     net = base - dist * _FUEL_CR_PER_DIST
     secs = dist * 25.0 / _NOMINAL_SPEED + _ROUTE_STOPS * _STOP_OVERHEAD_S
     return net / secs
@@ -81,10 +96,11 @@ def rank_routes(markets: list[dict], min_margin: int = 1,
     several haulers across the top-N routes instead of stacking them all on one (which
     would saturate it); ``best_route`` returns just the top entry.
 
-    ``coords`` is an optional ``{waypoint: (x, y)}`` map — when it covers both of a
-    route's endpoints the score becomes time-aware net-per-second (``_lane_score``);
-    otherwise (or with no map at all) that route keeps the time-blind margin × volume
-    score, so existing callers rank exactly as before.
+    ``coords`` is an optional ``{waypoint: (x, y)}`` map — when passed, EVERY route is
+    scored time-aware net-per-second (``_lane_score``): the real distance where both
+    endpoints are mapped, the pessimistic ``_UNMAPPED_DIST`` where either is not, so
+    the whole ranking sorts in one unit. With no map at all every route keeps the
+    time-blind margin × volume score — existing callers rank exactly as before.
     """
     if not markets:
         return []
@@ -204,8 +220,9 @@ def best_route(markets: list[dict], min_margin: int = 1,
         These don't refill the way an export/import pair does, so they're a last resort.
 
         ``sink_supply_cutoff`` skips importers already saturated at/above that supply
-        tier (see ``rank_routes``). ``coords`` (``{waypoint: (x, y)}``) opts a route into
-        the time-aware net-per-second score when both endpoints are mapped. This is the
+        tier (see ``rank_routes``). ``coords`` (``{waypoint: (x, y)}``) opts the WHOLE
+        ranking into the time-aware net-per-second score — unmapped endpoints score at
+        the pessimistic ``_UNMAPPED_DIST``, never the incomparable raw base. This is the
         single best of the ranked routes; the engine uses ``rank_routes`` directly to
         spread haulers across the top-N.
     """

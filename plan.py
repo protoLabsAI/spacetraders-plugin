@@ -71,7 +71,10 @@ def reconcile(prev: dict | None, partition: dict, ranked: list, *, route_strikes
         the supply tiers, so rotating BEFORE the margin collapses beats waiting for the
         strike hysteresis to react after it has. The no-steal rules stay intact (never a
         route another trader holds or carries in), and with no alternative the hauler
-        KEEPS its route — rotation must never idle a profitable ship. 0 disables;
+        KEEPS its route — rotation must never idle a profitable ship. The vacated lane
+        RESTS for the rest of the window (no later trader may pick it up until the next
+        reconcile) — handing it straight to the next at-threshold hauler would make
+        rotation a reshuffle, not a breather. 0 disables;
       * probes STATION at the active route's buy/sell waypoints (the most-assigned route, else
         the top ranked), surplus probes scout;
       * miners / siphoners hold their capability role.
@@ -152,7 +155,16 @@ def reconcile(prev: dict | None, partition: dict, ranked: list, *, route_strikes
                             and _route_key(r) != pk), None)
             if alt is not None:
                 used.add(_route_key(alt))
-                inbound.discard(pk)    # the rotated-off route is free again this window
+                # pk stays in ``inbound`` ON PURPOSE: the lane was vacated BECAUSE it's
+                # saturating, so no later trader may re-occupy it this same window (both
+                # the alt scan above and the fresh-pick branch below filter on inbound).
+                # Discarding it here handed the just-vacated lane straight to the next
+                # at-threshold hauler — fresh picks assigned together advance route_cycles
+                # in lockstep, so at every threshold window rotation degenerated into a
+                # fleet-wide reshuffle with zero rest for the saturated sink (the exact
+                # position churn this module exists to prevent). Next reconcile nobody
+                # carries it in, so it re-enters the pool after exactly one breather
+                # window — and the staggered pickup desyncs the counters as a bonus.
                 new[sym] = {"role": "trade", "route": alt, "station": None, "strikes": 0,
                             "since": _bump(prev_ships, sym, "trade"), "route_cycles": 0}
             else:

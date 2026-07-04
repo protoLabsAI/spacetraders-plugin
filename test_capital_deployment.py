@@ -1145,6 +1145,7 @@ class FakeAutopilotGame:
 def _wire_autopilot(fleet, watches, monkeypatch, game, tmp_path):
     plan = importlib.import_module(fleet.__name__.rsplit(".", 1)[0] + ".plan")
     monkeypatch.setattr(fleet.C, "call", game.call)
+    monkeypatch.setattr(fleet.T, "call", game.call)   # _market_scan pages via tools.call
     monkeypatch.setattr(fleet, "KNOBS", _K(route_strikes=2, contract_strikeouts=2,
                                            contract_cooldown=4, mining=True))
     monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "wstate.json")

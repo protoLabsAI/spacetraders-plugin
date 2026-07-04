@@ -2004,6 +2004,23 @@ async def _trade_route_loop(sym: str, deadline: float, route: dict, *, log=None)
     return f"completed {runs} fixed-route trade run(s)"
 
 
+async def _market_scan(system: str) -> list:
+    """Every MARKETPLACE waypoint symbol in the system, coordinates cached into
+    ``_WP_COORDS`` on the way. PAGINATED via tools._all_waypoints — the API caps a page
+    at 20 and the documented live system holds more (the sell guard once 'proved' no
+    buyer existed because the only importer sat on page 2; _good_markets was hardened
+    for exactly this). A single limit-20 GET here silently truncates BOTH surfaces this
+    scan feeds: ``market_wps`` (scout coverage + the per-window price refresh) and
+    ``_WP_COORDS`` (the time-aware lane score, where a missing endpoint demotes a route
+    to the pessimistic unmapped-distance score — so every page-2 market's routes would
+    rank as unknown-distance for the process lifetime, while the sqlite price map keeps
+    recording them). Errors propagate: a half scan must read as failed, not shorter."""
+    wps = await T._all_waypoints(system, {"traits": "MARKETPLACE"})
+    _WP_COORDS.update({w["symbol"]: (w["x"], w["y"]) for w in wps
+                       if w.get("x") is not None and w.get("y") is not None})
+    return [w["symbol"] for w in wps]
+
+
 async def autopilot(minutes: float, *, log=None) -> dict:
     """Run the fleet toward max credits for ``minutes`` — the zero-to-million engine.
     Contracts are per-AGENT (one active), so ONE trader works contracts (the capital
@@ -2021,14 +2038,11 @@ async def autopilot(minutes: float, *, log=None) -> dict:
     system = ships[0]["nav"]["systemSymbol"] if ships else None
     market_wps = []
     if system:
-        wps = await C.call("GET", f"/systems/{system}/waypoints",
-                           params={"traits": "MARKETPLACE", "limit": 20})
-        market_wps = [w["symbol"] for w in wps]
-        # The scan already carries every marketplace's coordinates — cache them so the
+        # Paginated marketplace scan; carries every marketplace's coordinates so the
         # route ranking is time-aware (net-per-second) and the ride-along picker can
         # prove a sink is a trivial hop from a delivery stop. Static within a reset.
-        _WP_COORDS.update({w["symbol"]: (w["x"], w["y"]) for w in wps
-                           if w.get("x") is not None and w.get("y") is not None})
+        # See _market_scan for why one limit-20 GET is not enough here.
+        market_wps = await _market_scan(system)
 
     # Growth engine (zero-to-million): reinvest profit first, then assign by role
     # (roles.assign_roles — classified by CAPABILITY, not just "has a hold"):
