@@ -15,6 +15,11 @@ spread — we rank by margin × tradeVolume (per-cycle throughput): a 10% route 
 60 units beats a 50% route capped at 5.
 """
 
+# PEP 604 unions (`dict | None`) in the signatures below are evaluated at def time,
+# so without this future import the module fails to IMPORT on Python 3.9 — and since
+# tools.py/fleet.py/__init__.py all import from here, that takes the whole plugin down.
+from __future__ import annotations
+
 
 # Supply tiers, ordered cheapest-to-buy / most-saturated-to-sell-into.
 _SUPPLY_ORDER = {"SCARCE": 0, "LIMITED": 1, "MODERATE": 2, "HIGH": 3, "ABUNDANT": 4}
