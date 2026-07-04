@@ -116,6 +116,11 @@ class FakeExtractTool:
 def _wire(fleet, monkeypatch, game, *, clock, tool=None):
     monkeypatch.setattr(fleet.C, "call", game.call)
     monkeypatch.setattr(fleet, "_ASTEROID_SURVEYS", {})    # module cache — isolate tests
+    # Record every skew-wait the loop asks for (proving the glue hands the REJECTION
+    # text to the parser) while returning 0 so the suite never actually sleeps.
+    game.conflict_waits = []
+    monkeypatch.setattr(fleet, "_conflict_wait_s",
+                        lambda out: game.conflict_waits.append(out) or 0.0)
 
     async def travel(sym, dest, *, max_hops=12, log=None):
         return True
@@ -195,6 +200,11 @@ def test_cooldown_409_gets_one_retry_after_waiting_the_cooldown_out(mods, monkey
 
     assert "1 mining run" in out                           # the skew cost a swing, not the window
     assert tool.calls == 3                                 # 409 → retry → two clean swings
+    # the retry waited the SERVER-stated remainder (parsed from the rejection itself —
+    # our own cooldown read said ready, which is exactly what the skew means)
+    assert game.conflict_waits == [
+        "Error: [4000] Ship action is still on cooldown for 2 second(s).",
+    ]
 
 
 def test_second_consecutive_rejection_bails_for_the_window(mods, monkeypatch):
@@ -210,6 +220,7 @@ def test_second_consecutive_rejection_bails_for_the_window(mods, monkeypatch):
 
     assert "can't extract" in out                          # bounded: retry once, then bail
     assert tool.calls == 2
+    assert len(game.conflict_waits) == 1                   # only the FIRST rejection waited
 
 
 def test_non_409_rejection_stays_terminal_immediately(mods, monkeypatch):
@@ -224,6 +235,25 @@ def test_non_409_rejection_stays_terminal_immediately(mods, monkeypatch):
 
     assert "can't extract" in out
     assert tool.calls == 1                                 # no retry for a terminal class
+    assert game.conflict_waits == []                       # and no skew-wait either
+
+
+def test_siphon_cooldown_409_gets_the_same_bounded_retry(mods, monkeypatch):
+    # The siphon loop carries its own copy of the 409 glue — drive it separately (the
+    # v2.4.2 lesson: a twin code path is not covered by its sibling's test).
+    fleet, client = mods
+    game = MiningGame(client, mounts=["MOUNT_GAS_SIPHON_I"])
+    tool = FakeExtractTool(game, outputs=[
+        "Error: [4000] Ship action is still on cooldown for 2 second(s).",
+    ])
+    _wire(fleet, monkeypatch, game, clock=(0.0, 1.0, 2.0, 3.0, 100.0))
+    monkeypatch.setattr(fleet.T, "st_siphon", tool)
+
+    out = asyncio.run(fleet._siphon_loop(SHIP, 50.0, ROCK, MARKET))
+
+    assert "1 siphon run" in out                           # the skew cost a swing, not the window
+    assert tool.calls == 3                                 # 409 → retry → two clean swings
+    assert len(game.conflict_waits) == 1
 
 
 # ── pure helpers ─────────────────────────────────────────────────────────────────────────
@@ -236,6 +266,18 @@ def test_cooldown_conflict_classifier(mods):
     assert not fleet._is_cooldown_conflict("Error: [4205] Waypoint is not an asteroid.")
     assert not fleet._is_cooldown_conflict("Error: [4228] Ship requires fuel.")
     assert not fleet._is_cooldown_conflict("")
+
+
+def test_conflict_wait_is_the_server_stated_remainder_bounded(mods):
+    # The rejection carries the server's own cooldown clock — the wait must come from
+    # THERE (+1s slack), because our cooldown read saying 0 is what the skew IS.
+    fleet, _ = mods
+    assert fleet._conflict_wait_s(
+        "Error: [4000] Ship action is still on cooldown for 2 second(s).") == 3.0
+    assert fleet._conflict_wait_s("… on cooldown for 58.5 second(s).") == 59.5
+    assert fleet._conflict_wait_s("… on cooldown for 500 second(s).") == 70.0   # capped
+    assert fleet._conflict_wait_s("Error: HTTP 409: conflict") == 0.0           # unparseable
+    assert fleet._conflict_wait_s("") == 0.0
 
 
 def test_survey_freshness_and_best_pick(mods, monkeypatch):

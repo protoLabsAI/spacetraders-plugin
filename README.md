@@ -176,10 +176,12 @@ Three engine upgrades from the operator's external deep-research synthesis:
 
 Alongside these, the **extract-409 retry**: a rejected extract/siphon that is the
 cooldown-skew shape (`[4000]`/HTTP 409 — the server's cooldown clock and ours disagree
-by a hair; five windows died to it in one live night) re-reads the ship's cooldown,
-waits it out, and retries **once**. A second consecutive rejection — or any other
-rejection class (wrong waypoint, no mount) — stays terminal, so the bail-on-reject guard
-that stops budget-burning extract spam is not weakened. The v2.7 research round also
+by a hair; five windows died to it in one live night) waits out the **server-stated
+remainder parsed from the rejection itself** (our own cooldown read saying "ready" is
+exactly what the skew means, so re-reading it alone could burn the retry instantly),
+re-reads the ship's cooldown as a backstop, and retries **once**. A second consecutive
+rejection — or any other rejection class (wrong waypoint, no mount) — stays terminal, so
+the bail-on-reject guard that stops budget-burning extract spam is not weakened. The v2.7 research round also
 corrected the reinvest **price book** to observed yard prices (probe ≈ 28k, light hauler
 ≈ 393k) so affordability gates stop delaying compounding past the point the treasury can
 actually pay.

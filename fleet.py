@@ -900,6 +900,21 @@ def _is_cooldown_conflict(out: str) -> bool:
     return "[4000]" in t or "HTTP 409" in t or "on cooldown" in t.lower()
 
 
+def _conflict_wait_s(out: str, cap: float = 70.0) -> float:
+    """Seconds to wait before the ONE cooldown-skew retry — the SERVER-stated remainder
+    parsed from the rejection itself ("… on cooldown for N second(s)"), plus a second of
+    slack. The whole point of the skew is that OUR cooldown read said ready while the
+    server's clock disagreed — so re-reading our side can wait ZERO and burn the single
+    retry on an instant second 409 (the same window-killer, one call later). The
+    rejection is the server's authoritative clock, so trust it first; ``_wait_cooldown``
+    still runs after as the idiomatic backstop. Capped (extract/survey cooldowns top out
+    around 70 s — a parse of some unrelated number must not stall the window); an
+    unparseable message → 0 (the _wait_cooldown re-read stays the only wait, exactly the
+    pre-parse behavior). Pure — host-free testable."""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*second", out or "")
+    return min(float(m.group(1)) + 1.0, cap) if m else 0.0
+
+
 async def _mining_loop(sym: str, deadline: float, asteroid: str, market: str, *, log=None) -> str:
     """A mining ship: fill the hold at an asteroid, sell at a market, repeat.
 
@@ -945,12 +960,14 @@ async def _mining_loop(sym: str, deadline: float, asteroid: str, market: str, *,
             out = await _extract_once(sym, asteroid)
             if "Error" in out:
                 if _is_cooldown_conflict(out) and not conflicted:
-                    # Cooldown skew (LIVE: 5 windows killed in one night): re-read the
-                    # ship's cooldown, wait it out, and retry ONCE. A second consecutive
-                    # rejection — 409 or otherwise — is terminal below.
+                    # Cooldown skew (LIVE: 5 windows killed in one night): wait out the
+                    # SERVER-stated remainder from the rejection (our own cooldown read
+                    # said ready — that's the skew), re-read as backstop, retry ONCE. A
+                    # second consecutive rejection — 409 or otherwise — is terminal below.
                     conflicted = True
                     if log:
                         log(f"{sym}: extract hit cooldown skew (409) — waiting it out, one retry")
+                    await asyncio.sleep(_conflict_wait_s(out))
                     await _wait_cooldown(sym)
                     continue
                 # The API rejected the extract (not an asteroid / no mount / etc.) — terminal,
@@ -1030,6 +1047,7 @@ async def _siphon_loop(sym: str, deadline: float, giant: str, market: str, *, lo
                     conflicted = True
                     if log:
                         log(f"{sym}: siphon hit cooldown skew (409) — waiting it out, one retry")
+                    await asyncio.sleep(_conflict_wait_s(out))   # server-stated remainder first
                     await _wait_cooldown(sym)
                     continue
                 if log:
