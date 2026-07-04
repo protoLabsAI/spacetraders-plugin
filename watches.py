@@ -87,12 +87,12 @@ def clear_epoch_state() -> None:
     """A universe wipe invalidates the treasury history: drop the high-water mark AND
     the capital-deployment clocks (over-floor since / last deployment — a dead epoch's
     rich treasury or stale ship buy must not color the new epoch's idle-capital story)
-    AND the gate-sighting memory (a dead epoch's gate waypoint / material list must
-    not draft carriers in the new universe) but KEEP the new reset epoch (the reset
-    watch just learned it)."""
+    AND the gate-sighting memory (a dead epoch's gate waypoint / material list /
+    stamped gate cargo must not draft carriers in the new universe) but KEEP the new
+    reset epoch (the reset watch just learned it)."""
     st = load_state()
     for k in ("high_water", "capital_over_floor_since", "last_deployment",
-              "gate_wp_seen", "gate_goods_seen"):
+              "gate_wp_seen", "gate_goods_seen", "gate_cargo"):
         st.pop(k, None)
     save_state(st)
 
@@ -249,7 +249,11 @@ def reconcile_deployment(spent: int) -> None:
 def stamp_deployment(now: float | None = None) -> None:
     """Record that capital was DEPLOYED (a hull bought, a gate delivery landed) — the
     evidence st-idle-capital needs to stay quiet. Called from the engine's two deploy
-    paths (``fleet._buy_ship_at_yard`` success, ``fleet.job_gate_supply`` delivery);
+    paths (``fleet._buy_ship_at_yard`` success, ``fleet.job_gate_supply`` delivery)
+    AND the manual tools that do the same deed by hand (``st_buy_ship``,
+    ``st_supply_construction``) — the watch's own run_prompt tells the agent to buy a
+    ship or supply the gate, so a manual follow-through that left no stamp made the
+    watch re-trip with a factually false 'no deployment' detail on the next poll;
     persistence failures are already swallowed by save_state (advisory state, never a
     reason to fail a buy)."""
     import time as _t

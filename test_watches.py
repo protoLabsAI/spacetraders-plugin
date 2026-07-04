@@ -236,11 +236,13 @@ def test_state_roundtrip_and_epoch_clear(tmp_path, monkeypatch):
     monkeypatch.setattr(W, "_state_path", lambda: tmp_path / "state.json")
     W.save_state({"high_water": 172_000, "reset_date": "2026-06-27",
                   "capital_over_floor_since": 1_000.0, "last_deployment": 2_000.0,
-                  "gate_wp_seen": "X1-FX92-I59", "gate_goods_seen": ["FAB_MATS"]})
+                  "gate_wp_seen": "X1-FX92-I59", "gate_goods_seen": ["FAB_MATS"],
+                  "gate_cargo": {"H-2": {"FAB_MATS": 26}}})
     W.clear_epoch_state()   # a wipe drops the treasury history but keeps the (new) epoch
     # the capital clocks are epoch-scoped too (a dead epoch's rich treasury / stale ship
-    # buy must not color the new epoch's idle-capital story), and so is the gate
-    # sighting (a dead epoch's gate waypoint must never draft carriers post-wipe)
+    # buy must not color the new epoch's idle-capital story), and so are the gate
+    # sighting and the stamped gate cargo (a dead epoch's gate waypoint / provenance
+    # must never draft carriers post-wipe)
     assert W.load_state() == {"reset_date": "2026-06-27"}
 
 

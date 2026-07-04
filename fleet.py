@@ -137,15 +137,22 @@ async def _held(sym: str, good: str) -> int:
     return sum(i["units"] for i in s["cargo"]["inventory"] if i["symbol"] == good)
 
 
-async def _buy(sym: str, good: str, target: int, *, max_price: float | None = None, log=None) -> None:
-    """Buy up to ``target`` units of ``good`` — bounded by two guards:
+async def _buy(sym: str, good: str, target: int, *, max_price: float | None = None,
+               floor: int = 0, log=None) -> None:
+    """Buy up to ``target`` units of ``good`` — bounded by three guards:
 
       * profitability: if ``max_price`` is set and the live unit price exceeds it, buy NOTHING
         (a buy above the ceiling is a guaranteed loss — a saturated market or over-priced
         contract good);
       * working capital: never commit more than ``max_spend_frac`` of current credits to this
         buy, so one high-value good can't drain the treasury into cargo and crater us when the
-        sell leg doesn't realize (analysis.affordable_units — the documented ASSAULT_RIFLES crash).
+        sell leg doesn't realize (analysis.affordable_units — the documented ASSAULT_RIFLES crash);
+      * treasury floor: with ``floor`` set, no chunk may take LIVE credits below it. A
+        caller's budget is a snapshot, but the treasury is fleet-SHARED and run_fleet
+        spends it concurrently — only a per-chunk live check can actually hold a
+        guaranteed floor (the gate rung's max(reserve_floor, buy_buffer/2): sized off
+        a round-start budget, its chunks used to keep buying while a trade hauler's
+        own leg drained the same treasury mid-flight).
     """
     from .analysis import affordable_units
     await C.call("POST", f"/my/ships/{sym}/dock")
@@ -169,12 +176,15 @@ async def _buy(sym: str, good: str, target: int, *, max_price: float | None = No
         s = await _ship(sym)
         room = s["cargo"]["capacity"] - s["cargo"]["units"]
         want = min(target - await _held(sym, good), room, 20)
-        if price:   # working-capital cap, re-checked against the LIVE (shared) treasury each chunk
-            want = affordable_units(await _credits(), price, room, want, max_spend_frac=frac)
+        if price:   # cash guards, re-checked against the LIVE (shared) treasury each chunk
+            credits_now = await _credits()
+            want = affordable_units(credits_now, price, room, want, max_spend_frac=frac)
+            if floor:
+                want = min(want, max(0, (credits_now - int(floor)) // int(price)))
         if want <= 0:
             if log and price:
                 log(f"{sym}: holding cash — {good} @ {price} exceeds the per-trade cap "
-                    f"({frac:g}× credits); bought {await _held(sym, good)}/{target}")
+                    f"({frac:g}× credits) or the cash floor; bought {await _held(sym, good)}/{target}")
             break
         try:
             r = await C.call("POST", f"/my/ships/{sym}/purchase",
@@ -979,28 +989,36 @@ _SHIP_COST = {"SHIP_PROBE": 40_000, "SHIP_LIGHT_HAULER": 450_000, "SHIP_HEAVY_FR
 _LONG_RANGE_FUEL = 1500   # a hull with this fuel cap can reach far contracts/routes a hauler can't
 
 
-async def _yard_stock(system: str) -> dict:
-    """``{ship_type: yard_waypoint}`` for every hull type an in-system shipyard actually
-    SELLS — scanned ONCE per reinvest pass and never cached across windows (yards restock
-    and change). The ladder consults this so an affordable-but-unsold rung can fall
-    through to the next rung the SAME window instead of ending reinvestment (the live
-    ≥1.5M wedge: the heavy-freighter rung matched, no X1-FX92 yard sells one, the buy
-    skipped, and the elif chain never reached the light-hauler rung — reinvest bought
-    NOTHING every window)."""
+async def _yard_stock(system: str) -> tuple[dict, bool]:
+    """``({ship_type: yard_waypoint}, proven)`` for every hull type an in-system shipyard
+    actually SELLS — scanned ONCE per reinvest pass and never cached across windows
+    (yards restock and change). The ladder consults this so an affordable-but-unsold
+    rung can fall through to the next rung the SAME window instead of ending
+    reinvestment (the live ≥1.5M wedge: the heavy-freighter rung matched, no X1-FX92
+    yard sells one, the buy skipped, and the elif chain never reached the light-hauler
+    rung — reinvest bought NOTHING every window).
+
+    ``proven`` is True only when EVERY yard read succeeded: a flaked per-yard GET
+    (exhausted-retry 429s are the live norm) leaves that yard's types simply ABSENT
+    from the dict, and reading absent-because-unread as not-sold is the empty-side lie
+    (the same possibly-incomplete-is-unproven doctrine as tools._good_markets) — except
+    here the consequence of the lie is a wrong-rung PURCHASE, not a skipped sale."""
     stock: dict = {}
     try:
         yards = await C.call("GET", f"/systems/{system}/waypoints",
                              params={"traits": "SHIPYARD", "limit": 20})
     except C.SpaceTradersError:
-        return stock
+        return stock, False
+    proven = True
     for y in yards or []:
         try:
             sy = await C.call("GET", f"/systems/{system}/waypoints/{y['symbol']}/shipyard")
         except C.SpaceTradersError:
+            proven = False   # this yard's stock is UNKNOWN, not empty
             continue
         for t in sy.get("shipTypes", []) or []:
             stock.setdefault(t.get("type"), y["symbol"])
-    return stock
+    return stock, proven
 
 
 async def _buy_ship_at_yard(ships: list, system: str, ship_type: str, *,
@@ -1011,7 +1029,7 @@ async def _buy_ship_at_yard(ships: list, system: str, ship_type: str, *,
     Pass ``yard`` when the caller already scanned availability (``_yard_stock``) so the
     ladder doesn't re-walk every shipyard per rung."""
     if yard is None:
-        stock = await _yard_stock(system)
+        stock, _ = await _yard_stock(system)   # a miss here only SKIPS — safe on a flake
         yard = stock.get(ship_type)
     if yard is None:
         if log:
@@ -1086,14 +1104,26 @@ async def _maybe_reinvest(ships: list, system: str, *, log=None) -> None:
         ("SHIP_LIGHT_HAULER", "buy_buffer", True),
     ]
     stock: dict | None = None   # lazy: scan yards only once a rung actually needs them
+    proven = True               # every yard read succeeded — absent really means unsold
     for ship_type, buffer_knob, gate in ladder:
         if not gate or not _affordable(ship_type, buffer_knob):
             continue
         if stock is None:
-            stock = await _yard_stock(system)
+            stock, proven = await _yard_stock(system)
         if ship_type not in stock:
-            # Execution-skip: the rung can't run HERE, so the next rung gets its turn
-            # this window (the wedge fix) — never a silent end to reinvestment.
+            if not proven:
+                # UNKNOWN ≠ unsold: a flaked yard read left this rung's absence
+                # unproven, and falling through would BUY the next rung — converting
+                # one exhausted-retry 429 into an irreversible wrong purchase (a 450k
+                # hauler while the fleet was deliberately banking for the heavy). The
+                # old chain's safe no-buy is the right move: skip the pass, retry on
+                # a clean scan next window.
+                if log:
+                    log(f"reinvest: yard scan incomplete — can't prove {ship_type} "
+                        f"is unsold in {system}; holding this window")
+                return
+            # Execution-skip: the rung provably can't run HERE, so the next rung gets
+            # its turn this window (the wedge fix) — never a silent end to reinvestment.
             if log:
                 log(f"reinvest: no shipyard in {system} sells {ship_type} — falling through")
             continue
@@ -1119,17 +1149,19 @@ def _remember_gate_sighting(gate_wp: str | None) -> None:
     ``watches.clear_epoch_state``). Disk, not module state, on purpose: the restart
     scenario that strands gate cargo mid-window (watchdog re-kick, hot reload) is
     exactly the one that wipes process-lifetime caches. A successful read that shows
-    NO gate under construction drops the whole memory — a finished gate must never
-    keep drafting carriers off a stale sighting."""
+    NO gate under construction drops the whole memory — sighting, material list AND
+    the stamped gate cargo — a finished gate must never keep drafting carriers off a
+    stale sighting (residue cargo goes back to the normal sell-off path)."""
     from . import watches as _W
     st = _W.load_state()
     if gate_wp:
         if st.get("gate_wp_seen") != gate_wp:
             st["gate_wp_seen"] = gate_wp
             _W.save_state(st)
-    elif "gate_wp_seen" in st or "gate_goods_seen" in st:
+    elif "gate_wp_seen" in st or "gate_goods_seen" in st or "gate_cargo" in st:
         st.pop("gate_wp_seen", None)
         st.pop("gate_goods_seen", None)
+        st.pop("gate_cargo", None)
         _W.save_state(st)
         _GATE_GOODS_SEEN.clear()
 
@@ -1211,15 +1243,67 @@ def _recall_gate_goods() -> set:
     return set(_W.load_state().get("gate_goods_seen") or [])
 
 
+# ── gate-cargo provenance — stamped at BUY time, consumed at delivery ────────────────
+# Cargo symbols cannot tell a cut gate window's leftovers from trade capital, and the
+# plan route cannot either: a plan-LESS spare (reconcile ran out of ranked routes →
+# route None; _trade_loop picks routes dynamically and never writes the plan) or a
+# hauler whose route was SWAPPED after strikes can hold a gap-good tail that is pure
+# trade capital — and inferring provenance from the mutable route drafted both shapes
+# treasury-blind and donated the paid-for load to the site at zero revenue. So the
+# shopping leg stamps what it buys ({ship: {good: units}}) in the watch-state file —
+# the same epoch-scoped home as the gate sighting (a universe wipe or a finished gate
+# clears it; disk, because the restart that strands gate cargo mid-window wipes module
+# state) — and ONLY stamped units are ever treated as deliverable gate cargo.
+
+
+def _stamped_gate_cargo(sym: str) -> dict:
+    """``{good: units}`` of ``sym``'s hold the gate rung BOUGHT — the provenance
+    ground truth the carrier check and both delivery legs consult."""
+    from . import watches as _W
+    return dict(((_W.load_state().get("gate_cargo") or {}).get(sym)) or {})
+
+
+def _stamp_gate_cargo(sym: str, good: str, units: int) -> None:
+    """Record a gate-shopping buy the moment it lands (not at delivery — a cut window
+    or failed gate leg is exactly when provenance matters most)."""
+    if int(units) <= 0:
+        return
+    from . import watches as _W
+    st = _W.load_state()
+    held = st.setdefault("gate_cargo", {}).setdefault(sym, {})
+    held[good] = int(held.get(good) or 0) + int(units)
+    _W.save_state(st)
+
+
+def _consume_gate_cargo(sym: str, good: str, units: int) -> None:
+    """A delivery landed — its stamped units are spent provenance. Leaving them would
+    let a later TRADE buy of the same good on the same hull inherit gate provenance
+    and be donated."""
+    from . import watches as _W
+    st = _W.load_state()
+    ships = st.get("gate_cargo") or {}
+    held = ships.get(sym) or {}
+    left = int(held.get(good) or 0) - int(units)
+    if left > 0:
+        held[good] = left
+    else:
+        held.pop(good, None)
+        if not held:
+            ships.pop(sym, None)
+    _W.save_state(st)
+
+
 def _plan_route_good(sym: str) -> str | None:
-    """The good ``sym``'s PERSISTENT plan route trades, or None — the gate rung's
-    PROVENANCE line. The gate's gap goods are ordinary market goods (the rung's whole
-    premise is an in-system exporter), so a FAB_MATS route can rank and be
-    plan-assigned — and then cargo symbols alone cannot tell a cut gate window's
-    leftovers from that route's bought-not-yet-sold load (the sell-guard deliberately
-    holds it across cut windows for its known sink). Donating the route's cargo to
-    the site forfeits the cost basis AND the whole sell leg at zero revenue,
-    silently — so the ship's own route good is never treated as gate cargo."""
+    """The good ``sym``'s PERSISTENT plan route trades, or None. The gate's gap goods
+    are ordinary market goods (the rung's whole premise is an in-system exporter), so
+    a FAB_MATS route can rank and be plan-assigned — and then cargo symbols alone
+    cannot tell a cut gate window's leftovers from that route's bought-not-yet-sold
+    load (the sell-guard deliberately holds it across cut windows for its known sink).
+    The BUY-TIME stamp (``_stamp_gate_cargo``) is the gate rung's provenance ground
+    truth — the route can't vouch for a plan-less or route-swapped hauler — but the
+    route good still rules two spots on top of it: the shopping leg never buys it on
+    this hull, and the carrier/carry legs never ship it even when stamped units of it
+    exist (an orphaned stamp must not donate the route's working cargo)."""
     from . import plan as _plan
     a = ((_plan.load() or {}).get("ships") or {}).get(sym) or {}
     return (a.get("route") or {}).get("good") or None
@@ -1236,15 +1320,23 @@ async def _gate_carrier(spares: list, system: str, gate_wp: str) -> str | None:
     loop whose _dump_except sold the paid-for materials at the buy market's bid, or
     jettisoned them), and a same-window reinvest buy shifting traders[-1] onto the new
     hull did the same even with credits above the buffer. Costs one construction GET,
-    and only when a spare actually has cargo aboard.
+    and only when a spare actually holds STAMPED gate cargo.
 
-    PROVENANCE GUARD: a spare whose only gap-good cargo is its OWN plan route's good
-    (``_plan_route_good``) is NOT a carrier — that hold is trade capital mid-route,
-    and drafting it (treasury-blind, by design) would hand it to the zero-revenue
-    delivery leg. Its route sells that cargo at its confirmed sink instead."""
-    holders = [s for s in spares
-               if any(int(i.get("units") or 0) > 0
-                      for i in (s.get("cargo") or {}).get("inventory") or [])]
+    PROVENANCE GUARD (buy-time stamps): only cargo the gate rung's own shopping leg
+    STAMPED (``_stamp_gate_cargo``) counts — a gap-good tail without a stamp is trade
+    capital whatever the plan says (a plan-less spare's dynamic ``_trade_loop`` buy, a
+    route swapped after strikes with the old good's unsold tail still aboard), and
+    drafting it (treasury-blind, by design) would hand it to the zero-revenue delivery
+    leg. Belt-and-suspenders on top: the ship's CURRENT plan-route good is never
+    drafted even when stamped units of it exist (an orphaned stamp must not let the
+    route's working cargo ship) — its route sells that hold at its confirmed sink."""
+    holders = []
+    for s in spares:
+        stamped = _stamped_gate_cargo(s.get("symbol"))
+        if stamped and any(int(i.get("units") or 0) > 0
+                           and int(stamped.get(i.get("symbol")) or 0) > 0
+                           for i in (s.get("cargo") or {}).get("inventory") or []):
+            holders.append((s, stamped))
     if not holders:
         return None
     from .exploration import construction_gaps
@@ -1254,10 +1346,10 @@ async def _gate_carrier(spares: list, system: str, gate_wp: str) -> str | None:
         _remember_gate_goods(gap_goods)
     except C.SpaceTradersError:
         gap_goods = _recall_gate_goods()    # a stale list beats dumping paid-for cargo
-    for s in holders:
+    for s, stamped in holders:
         own = _plan_route_good(s.get("symbol"))
         if any(i.get("symbol") in gap_goods and i.get("symbol") != own
-               and int(i.get("units") or 0) > 0
+               and min(int(i.get("units") or 0), int(stamped.get(i.get("symbol")) or 0)) > 0
                for i in (s.get("cargo") or {}).get("inventory") or []):
             return s.get("symbol")
     return None
@@ -1268,7 +1360,8 @@ async def _gate_dispatch(traders: list, system: str | None) -> tuple[str | None,
 
     Three rules the window-open credits snapshot can't serve:
 
-      * carrier-first — a spare already holding gate materials is drafted regardless of
+      * carrier-first — a spare already holding STAMPED gate materials (buy-time
+        provenance, never a symbol match) is drafted regardless of
         the treasury (``_gate_carrier``): the leftover-first delivery inside
         job_gate_supply is the no-dump guarantee, and it only runs if the loaded ship
         re-enters gate duty;
@@ -1301,9 +1394,13 @@ async def _gate_dispatch(traders: list, system: str | None) -> tuple[str | None,
 async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) -> str:
     """Buy the gate's missing materials at in-system markets and deliver them to the
     construction site, round trip after round trip until the window ends or a guard
-    stops it. Every round re-reads the site (other agents supply it too) and re-budgets
+    stops it. Every round re-reads the site (other agents supply it too) and budgets
     from LIVE credits (``gate_spend_budget`` — never below max(reserve_floor,
-    buy_buffer/2), never more than max_spend_frac of the treasury). Materials a prior
+    buy_buffer/2), never more than max_spend_frac of the treasury); the budget is
+    RE-derived after the travel leg lands and the floor rides into ``_buy`` as a hard
+    per-chunk guard — the treasury is fleet-shared and run_fleet spends it
+    concurrently, so a round-start snapshot aged minutes by a travel leg licensed
+    chunk-buys straight through the guaranteed floor. Materials a prior
     (cut) window already bought are delivered FIRST — before the budget gate — and
     non-gate cargo is NEVER dumped: a drafted hauler's trade tail (the sell-guard holds
     unsold cargo across windows for its known buyer) rides along, shopping fills only
@@ -1318,12 +1415,15 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
     by the spend (``watches.reconcile_deployment``) — deliberate deployment must never
     read as a treasury crash.
 
-    PROVENANCE GUARD (``_plan_route_good``): the ship's OWN plan-route good is trade
-    capital even when the gate lists it — the carry leg never delivers it (that would
-    donate the route's paid-for load at zero revenue), and the shopping leg never buys
-    it on THIS hull (the supply call sends every held unit of the good, so a gate buy
-    would blend with the held trade tail and donate both). The route sells that hold
-    at its confirmed sink; a hauler on a different route supplies the good instead."""
+    PROVENANCE GUARD: only units the shopping leg STAMPED at buy time
+    (``_stamp_gate_cargo``) are ever delivered — an unstamped gap-good tail is trade
+    capital whatever its symbol says (a plan-less hauler's dynamic trade buy, a
+    swapped route's unsold load), and the mutable plan route cannot vouch for it. On
+    top of the stamps, the ship's OWN plan-route good is never shopped on THIS hull
+    (``_plan_route_good`` — a same-symbol gate buy riding next to the route's held
+    tail invites exactly the blend the stamps exist to prevent) and never delivered
+    by the carry leg. The route sells that hold at its confirmed sink; a hauler on a
+    different route supplies the good instead."""
     from . import prices as _P
     from .exploration import construction_gaps, gate_spend_budget, market_sources
     system = T._system_of(gate_wp)
@@ -1359,17 +1459,20 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
         # _dump_except.)
         s = await _ship(sym)
         gap_goods = {g["good"] for g in gaps}
-        # own_good excluded: same symbol, different provenance — that inventory is the
-        # route's bought-not-yet-sold load, not a gate leftover (see the docstring).
+        # Only STAMPED units are gate leftovers (buy-time provenance) — a same-symbol
+        # unstamped tail is trade capital and rides along untouched; own_good is
+        # excluded on top (see the docstring's guard).
+        stamped = _stamped_gate_cargo(sym)
         carry = next((it for it in s["cargo"]["inventory"]
                       if it["symbol"] in gap_goods and it["symbol"] != own_good
-                      and it["units"] > 0), None)
+                      and min(it["units"], int(stamped.get(it["symbol"]) or 0)) > 0), None)
         if carry is not None:
             # Capped at the LIVE gap: another agent may have supplied the site since
             # this cargo was bought, and over-delivering errors the supply call. Any
             # residue simply stops matching a gap next round and is sold off normally.
             gap = next(g["missing"] for g in gaps if g["good"] == carry["symbol"])
-            good, held = carry["symbol"], min(carry["units"], gap)
+            good, held = carry["symbol"], min(carry["units"],
+                                              int(stamped.get(carry["symbol"]) or 0), gap)
         else:
             room = s["cargo"]["capacity"] - s["cargo"]["units"]
             if room <= 0:
@@ -1464,24 +1567,44 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
                 continue
             s = await _ship(sym)
             room = s["cargo"]["capacity"] - s["cargo"]["units"]
+            # RE-budget from LIVE credits now the travel leg is behind us: the round-
+            # start budget aged minutes in flight while other ships spent the same
+            # shared treasury — sizing off the stale snapshot chunk-bought below the
+            # guaranteed floor (a single concurrent job_trade buy can commit up to
+            # max_spend_frac of the treasury mid-travel).
+            budget = gate_spend_budget(await _credits(), KNOBS.get("reserve_floor") or 0,
+                                       KNOBS.get("buy_buffer") or 0, KNOBS.get("max_spend_frac"),
+                                       KNOBS.get("gate_buffer") or 0)
             want = min(room, missing, budget // price)
             if want <= 0:
                 return (f"gate supply holding — budget {budget:,} cr won't buy a unit of "
                         f"{good} @ {price} ({runs} run(s), {delivered} units)")
             prior = await _held(sym, good)
-            await _buy(sym, good, want, log=log)
-            held = await _held(sym, good)
-            if held == 0:
-                return (f"gate supply stopped — couldn't buy {good} at {src} "
-                        f"({runs} run(s), {delivered} units)")
-            if held > prior:
+            # The floor rides into _buy as a hard per-chunk guard against the LIVE
+            # treasury — the budget above is still a snapshot the fleet keeps spending
+            # under (gate_spend_budget's floor, kept in lockstep). Target is
+            # prior + want: _buy counts TOTAL held units, and an unstamped same-symbol
+            # trade tail riding along must not eat the shopping allowance.
+            await _buy(sym, good, prior + want,
+                       floor=max(int(KNOBS.get("reserve_floor") or 0),
+                                 int(KNOBS.get("buy_buffer") or 0) // 2), log=log)
+            total = await _held(sym, good)
+            bought = total - prior
+            if bought > 0:
                 # Deliberate deployment: step the st-drawdown high-water mark down by
                 # the spend at BUY time (not delivery — a failed gate leg must not
                 # leave the mark unreconciled), so spending the rung is licensed to do
                 # can never read as a treasury crash. Receipt-approximate: units × the
-                # live unit price just read.
+                # live unit price just read. The stamp is the same-moment provenance:
+                # only these units may ever be delivered — a pre-existing same-symbol
+                # tail is trade capital and stays aboard for its route.
                 from . import watches as _W
-                _W.reconcile_deployment((held - prior) * price)
+                _W.reconcile_deployment(bought * price)
+                _stamp_gate_cargo(sym, good, bought)
+            held = min(total, int(_stamped_gate_cargo(sym).get(good) or 0), missing)
+            if held <= 0:
+                return (f"gate supply stopped — couldn't buy {good} at {src} "
+                        f"({runs} run(s), {delivered} units)")
         if not await travel_to(sym, gate_wp, log=log):
             return f"holding {held}×{good} but couldn't reach the gate {gate_wp}"
         try:
@@ -1493,6 +1616,8 @@ async def job_gate_supply(sym: str, gate_wp: str, deadline: float, *, log=None) 
             return f"gate delivery failed at {gate_wp} ({e}) — holding {held}×{good}"
         runs += 1
         delivered += held
+        _consume_gate_cargo(sym, good, held)   # spent provenance — a later trade buy
+        #                                        of the same good must not inherit it
         from . import watches as _W
         _W.stamp_deployment()   # st-idle-capital's other deploy path
         E.emit("construction_supplied",
