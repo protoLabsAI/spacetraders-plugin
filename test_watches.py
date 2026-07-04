@@ -100,6 +100,79 @@ def test_unknown_frame_counts_conservatively():
     assert W.net_worth(0, [_ship("FRAME_FUTURE_HULL")]) == 25_000
 
 
+# ── liquid treasury (st-drawdown metric: credits + cargo at sell value, hulls excluded) ──
+
+def _hold(*items):
+    # a ship with the given (symbol, units) cargo — hull frame given but must NOT count
+    return {"frame": {"symbol": "FRAME_HEAVY_FREIGHTER"},
+            "cargo": {"inventory": [{"symbol": s, "units": u} for s, u in items]}}
+
+
+def test_sell_index_takes_the_best_buyer_per_good():
+    # Best (max) sell price per good across the system — the value a hauler realizes at
+    # the best in-system sink, not wherever it happens to be parked.
+    pm = [
+        {"waypointSymbol": "A", "tradeGoods": [{"symbol": "FUEL", "sellPrice": 90},
+                                               {"symbol": "IRON", "sellPrice": 300}]},
+        {"waypointSymbol": "B", "tradeGoods": [{"symbol": "FUEL", "sellPrice": 110}]},
+    ]
+    assert W.sell_index(pm) == {"FUEL": 110, "IRON": 300}
+
+
+def test_sell_index_good_with_no_buyer_is_absent_not_zero():
+    # A good no market buys is simply not in the index (→ 0 in cargo_value), never a
+    # phantom 0-price key; an empty/malformed map is empty, not an error.
+    idx = W.sell_index([{"waypointSymbol": "A",
+                         "tradeGoods": [{"symbol": "FUEL", "sellPrice": 100}]}])
+    assert idx == {"FUEL": 100} and "ASSAULT_RIFLES" not in idx
+    assert W.sell_index([]) == {} and W.sell_index([{"tradeGoods": None}]) == {}
+
+
+def test_cargo_value_sums_units_times_best_sell():
+    ships = [_hold(("FUEL", 10), ("IRON", 3)), _hold(("FUEL", 5))]
+    assert W.cargo_value(ships, {"FUEL": 100, "IRON": 300}) == 15 * 100 + 3 * 300
+
+
+def test_cargo_value_unsellable_or_unmapped_good_is_zero():
+    # The false-negative guard's core: a good with no live buyer values at 0, so a
+    # collapsed/stranded position reads as a treasury DROP, never a masked holding.
+    assert W.cargo_value([_hold(("ASSAULT_RIFLES", 200))], {"FUEL": 100}) == 0
+
+
+def test_cargo_value_handles_empty_and_missing_cargo():
+    assert W.cargo_value([{"cargo": {"inventory": []}}, {}], {"FUEL": 100}) == 0
+    assert W.cargo_value([], {"FUEL": 100}) == 0
+
+
+def test_treasury_is_credits_plus_sellable_cargo_and_excludes_hulls():
+    # The working-capital cycle is treasury-NEUTRAL: 23k credits + 400 units of FABRICS
+    # (bought with the credits that left) come back as cargo value at sell price. The
+    # 1M hull frame on the ship is DELIBERATELY not counted.
+    ships = [_hold(("FABRICS", 400))]
+    assert W.treasury_worth(23_000, ships, {"FABRICS": 500}) == 23_000 + 400 * 500
+    # net_worth (the flatline/goal consumer) DOES count that hull — the two metrics
+    # diverge on purpose: a loss alarm tracks recoverable value, a growth goal rewards
+    # fleet capability.
+    assert W.net_worth(23_000, ships) > W.treasury_worth(23_000, ships, {"FABRICS": 500})
+
+
+def test_treasury_crash_still_trips_when_cargo_is_unsellable():
+    # credits gone AND cargo unsellable → treasury falls to ~credits so the drawdown
+    # ratio crosses frac 0.5 and TRIPS (contrast: hull-counting net_worth would hide it).
+    ships = [_hold(("ASSAULT_RIFLES", 200))]
+    worth = W.treasury_worth(30_000, ships, {"FUEL": 100})
+    assert worth == 30_000
+    assert W.drawdown(worth, 604_000, 0.5)[0] is True
+
+
+def test_treasury_working_capital_cycle_does_not_trip():
+    # The live false positive: the credits that swung out of the account are sitting as
+    # sellable cargo, so treasury ≈ the high-water mark → no trip.
+    ships = [_hold(("FABRICS", 900))]                      # 900 × 640 = 576k at sell
+    worth = W.treasury_worth(23_000, ships, {"FABRICS": 640})
+    assert W.drawdown(worth, 604_000, 0.5)[0] is False     # 599k vs a 302k trip line
+
+
 def test_bucket_absorbs_jitter_but_registers_motion():
     # Same-bucket drift → same evidence (reads as a stall); a real trade jumps buckets →
     # new evidence (progress). A drift that happens to CROSS a bucket edge also reads as

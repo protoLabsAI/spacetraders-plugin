@@ -106,23 +106,58 @@ def _fake_call(responses: dict):
     return call
 
 
-def test_drawdown_verifier_ratchets_and_trips(pkg, reg, tmp_path, monkeypatch):
+def test_drawdown_verifier_measures_liquid_treasury(pkg, reg, tmp_path, monkeypatch):
+    # Drives the REGISTERED verifier (the v2.4.2 glue-bug rule — the pure treasury math
+    # is tested in test_watches, but the wiring that fetches ships + prices and feeds
+    # treasury_worth into drawdown ships only if THIS end-to-end case holds). The metric
+    # is credits + cargo-at-realizable-sell-value, hulls excluded.
     import importlib
 
     watches = importlib.import_module(f"{pkg.__name__}.watches")
+    prices = importlib.import_module(f"{pkg.__name__}.prices")
     client = importlib.import_module(f"{pkg.__name__}.client")
     monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "state.json")
     verify = reg.verifiers["spacetraders:drawdown"]
     spec = {"args": {"frac": 0.5}}
 
-    monkeypatch.setattr(client, "call", _fake_call({"GET /my/agent": {"credits": 172_000}}))
-    res = asyncio.run(verify(spec, None))
-    assert res.met is False                       # first reading sets the mark, no trip
-    assert watches.load_state()["high_water"] == 172_000
+    # Seeded system price map (host-free sqlite read in prod): FABRICS has an in-system
+    # buyer at 640; ASSAULT_RIFLES has none (values at 0 — unsellable).
+    monkeypatch.setattr(prices, "price_map", lambda system: [
+        {"waypointSymbol": "X1-AB-A1", "tradeGoods": [{"symbol": "FABRICS", "sellPrice": 640}]}])
 
-    monkeypatch.setattr(client, "call", _fake_call({"GET /my/agent": {"credits": 36_000}}))
-    res = asyncio.run(verify(spec, None))          # the June shape: 172k → 36k
-    assert res.met is True and "36,000" in res.reason
+    def fleet(credits, inventory):
+        return {"GET /my/agent": {"credits": credits},
+                "GET /my/ships": [{"nav": {"systemSymbol": "X1-AB"},
+                                   "frame": {"symbol": "FRAME_HEAVY_FREIGHTER"},  # 1M hull, uncounted
+                                   "cargo": {"inventory": inventory}}]}
+
+    # 1) Peak: 604k credits, empty holds → sets the high-water mark, no trip.
+    monkeypatch.setattr(client, "call", _fake_call(fleet(604_000, [])))
+    res = asyncio.run(verify(spec, None))
+    assert res.met is False
+    assert watches.load_state()["high_water"] == 604_000
+
+    # 2) The live false positive: credits swung to 23k because the fleet's working
+    # capital is now in-flight CARGO (haulers bought inventory; the engine was down so
+    # sell legs couldn't run). Raw credits (23k < 302k trip line) would fire — liquid
+    # treasury (23k + 900×640 = 599k, ≈ the stable mark) does NOT.
+    monkeypatch.setattr(client, "call", _fake_call(fleet(23_000, [{"symbol": "FABRICS", "units": 900}])))
+    res = asyncio.run(verify(spec, None))
+    assert res.met is False                          # working-capital cycle is treasury-neutral
+    assert "cargo 576,000" in res.reason and "treasury 599,000" in res.reason
+
+    # 3) A GENUINE crash: credits gone AND the cargo is unsellable (a bought-high/
+    # sold-low or market-collapse left ASSAULT_RIFLES no in-system buyer) → treasury
+    # falls to ~credits, crosses frac 0.5, TRIPS. A hull-counting metric would hide this
+    # (2.6M→2.4M, never crossing) — the false-negative the design exists to prevent.
+    monkeypatch.setattr(client, "call",
+                        _fake_call(fleet(30_000, [{"symbol": "ASSAULT_RIFLES", "units": 200}])))
+    res = asyncio.run(verify(spec, None))
+    assert res.met is True and "treasury 30,000" in res.reason
+
+    # 4) …and the same crash with EMPTY holds still trips (the classic 172k→36k shape).
+    monkeypatch.setattr(client, "call", _fake_call(fleet(30_000, [])))
+    assert asyncio.run(verify(spec, None)).met is True
 
 
 def test_reset_verifier_baselines_then_trips_and_rolls_epoch(pkg, reg, tmp_path, monkeypatch):

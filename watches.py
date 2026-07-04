@@ -6,9 +6,17 @@ see docs/engine-rewrite.md). When one trips, its ``run_prompt`` fires as an agen
 in the durable Activity thread — the reflex arc is: poll → trip → wake the brain.
 
 * ``st-reset``             — the universe wiped (GET / reset date changed) → recovery playbook
-* ``st-drawdown``          — credits under ``frac`` × the persisted high-water mark → diagnose
-  (deployment-reconciled: a deliberate spend — hull bought, gate materials funded —
-  steps the mark down via ``reconcile_deployment``, so only LOSSES trip it)
+* ``st-drawdown``          — the LIQUID TREASURY (credits + cargo at realizable sell
+  value, HULLS EXCLUDED) under ``frac`` × the persisted high-water mark → diagnose.
+  Cargo is counted so a deployed trade fleet's credits↔cargo working-capital cycle is
+  treasury-neutral (raw credits false-fired at 23k vs a 604k mark while ~250k of the
+  fleet's capital sat in in-flight cargo the sell legs hadn't run yet); hulls are
+  excluded because a SpaceTraders ship has no resale market (recoverable value ≈ 0), so
+  book value would desensitize the ratio and hide a real crash. Still
+  deployment-reconciled: a deliberate spend — a hull bought (credits → an uncounted
+  hull), gate materials funded (credits → materials consumed by construction) — steps
+  the mark down via ``reconcile_deployment``, still required precisely because those
+  deploys lower the excluded-asset treasury, so only LOSSES trip it)
 * ``st-contract-deadline`` — an accepted contract is running out of runway → reprioritize
 * ``st-flatline``          — net worth unchanged for ``stall_after`` checks → diagnose
   (this one never *meets*; it leans on the watch system's stall detector — evidence
@@ -160,11 +168,63 @@ _FRAME_VALUE = {
 
 
 def net_worth(credits: int, ships: list[dict]) -> int:
-    """credits + conservative fleet book value (frame-based; unknown frames count 25k)."""
+    """credits + conservative fleet book value (frame-based; unknown frames count 25k).
+
+    This is the st-flatline / net_worth-GOAL metric — it WANTS fleet capability rewarded
+    (a bought hull must not read as a loss), and its number only feeds a ~2k stall
+    bucket, so the rough replacement-cost frame value is fine here. The st-drawdown LOSS
+    alarm is the opposite need and uses ``treasury_worth`` instead: it excludes hulls (no
+    resale ⇒ ~0 recoverable) and counts cargo at realizable sell value."""
     fleet_value = sum(
         _FRAME_VALUE.get(((s.get("frame") or {}).get("symbol") or ""), 25_000) for s in ships
     )
     return int(credits) + fleet_value
+
+
+# ── liquid-treasury valuation (the st-drawdown loss metric) ──────────────────────────
+# Deliberately NOT net_worth: a loss alarm must track RECOVERABLE value. Hulls have no
+# SpaceTraders resale market (recoverable ≈ 0) and a large near-constant hull mass would
+# desensitize a ratio alarm — the canonical 172k→36k crash would read as a few-percent
+# net_worth dip and never cross frac. So hulls are excluded and cargo is valued at the
+# best price a buyer in the system will actually pay.
+
+def sell_index(price_map: list[dict]) -> dict[str, int]:
+    """Best (max) recorded ``sellPrice`` per good across a system's ``prices.price_map``
+    rows — what a unit is worth if a hauler carried it to the best buyer in the system.
+    Input shape: ``[{waypointSymbol, tradeGoods:[{symbol, sellPrice, ...}]}, ...]``. A
+    good with NO buyer listing anywhere is simply ABSENT from the index (it values at 0
+    in ``cargo_value`` — unsellable inventory is not treasury), never a phantom key."""
+    best: dict[str, int] = {}
+    for row in price_map or []:
+        for g in row.get("tradeGoods") or []:
+            sym, sp = g.get("symbol"), g.get("sellPrice")
+            if not sym or sp is None:
+                continue
+            sp = int(sp)
+            if sym not in best or sp > best[sym]:
+                best[sym] = sp
+    return best
+
+
+def cargo_value(ships: list[dict], sell: dict[str, int]) -> int:
+    """Realizable value of everything in the fleet's holds: units × the good's best
+    in-system sell price, summed over every ship's ``cargo.inventory``. An unknown or
+    unsellable good (no live buyer) values at 0 — so stranded/collapsed inventory reads
+    as a treasury DROP, never a masked position a loss alarm would be soothed by."""
+    total = 0
+    for s in ships or []:
+        for item in (s.get("cargo") or {}).get("inventory") or []:
+            total += int(item.get("units") or 0) * int(sell.get(item.get("symbol"), 0))
+    return total
+
+
+def treasury_worth(credits: int, ships: list[dict], sell: dict[str, int]) -> int:
+    """The LIQUID treasury st-drawdown measures: credits + cargo at realizable sell
+    value, HULLS DELIBERATELY NOT COUNTED (see the section note). Valuing cargo at sell
+    price makes the credits↔cargo working-capital cycle treasury-neutral — killing the
+    deployed-fleet false positive — without blinding the alarm to a real bought-high/
+    sold-low or fuel/refit loss (those still drop credits with no offsetting cargo)."""
+    return int(credits) + cargo_value(ships, sell)
 
 
 def worth_bucket(worth: int, step: int = 2_000) -> str:
@@ -237,16 +297,24 @@ def idle_floor(base: int, gate_building: bool, gate_buffer: int) -> int:
 
 def reconcile_deployment(spent: int) -> None:
     """Deliberate capital deployment (a hull bought, gate materials funded) converts
-    credits into ASSETS — step the persisted st-drawdown high-water mark DOWN by the
-    spend, so the watch keeps measuring LOSSES (the June 172k→36k crash shape) instead
-    of firing on spending the engine did on purpose. Without this the gate rung trips
-    it deterministically: the rung is licensed to spend down to gate_buffer (1M) while
-    a live ~2.4M mark puts the trip line at 1.2M — and since materials and hulls never
-    come back as credits and the mark only ratchets up, the alarm would re-fire on
-    every window_closed re-arm, forever. The mark still ratchets UP from live credits
-    on the next poll (``drawdown``), so an over-correction self-heals; no mark yet
-    means nothing to reconcile (a fresh agent's first buys can't be 'down' from
-    anything)."""
+    credits into an asset the st-drawdown treasury metric does NOT count — step the
+    persisted high-water mark DOWN by the spend, so the watch keeps measuring LOSSES
+    (the June 172k→36k crash shape) instead of firing on spending the engine did on
+    purpose.
+
+    STILL REQUIRED under the credits+cargo treasury metric (v2.8.0): ``treasury_worth``
+    values cargo at realizable sell price, so the ordinary buy→sell TRADE cycle is
+    treasury-neutral and needs no reconciling — but a HULL purchase moves credits into a
+    hull the metric deliberately EXCLUDES (no SpaceTraders resale), and gate materials
+    are CONSUMED by construction and leave the treasury entirely. Both are licensed
+    deploys, not losses, yet both lower the treasury — so the mark must step down with
+    them or the gate rung trips the alarm deterministically: the rung is licensed to
+    spend down to gate_buffer (1M) while a live ~2.4M mark puts the trip line at 1.2M,
+    and since deployed capital never returns as credits and the mark only ratchets up,
+    the alarm would re-fire on every window_closed re-arm, forever. The mark still
+    ratchets UP from live treasury on the next poll (``drawdown``), so an over-correction
+    self-heals; no mark yet means nothing to reconcile (a fresh agent's first buys can't
+    be 'down' from anything)."""
     if int(spent) <= 0:
         return
     st = load_state()

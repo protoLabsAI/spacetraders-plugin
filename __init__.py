@@ -125,26 +125,44 @@ def register(registry) -> None:
         registry.register_goal_verifier("spacetraders:net_worth", _verify_net_worth)
 
         async def _verify_drawdown(spec, ctx):
-            # Met = the treasury CRASHED below frac × the persisted high-water mark
-            # (the June incident's shape: 172k peak → 36k band). The mark ratchets
-            # up inside the verifier — ground truth owns its own history until
-            # protoAgent #1632 gives metrics a real home.
+            # Met = the LIQUID TREASURY (credits + cargo at realizable sell value, hulls
+            # EXCLUDED) crashed below frac × the persisted high-water mark (the June
+            # incident's shape: 172k peak → 36k band). Cargo is valued so a deployed
+            # trade fleet's credits↔cargo working-capital cycle is treasury-neutral —
+            # raw credits false-fired at 23k vs a 604k mark while ~250k of the fleet's
+            # capital sat in in-flight cargo (sell legs pending). Hulls are excluded (no
+            # SpaceTraders resale ⇒ ~0 recoverable, and a big constant hull mass would
+            # desensitize the ratio and mask a real crash). The mark ratchets up inside
+            # the verifier — ground truth owns its own history until protoAgent #1632
+            # gives metrics a real home.
             from graph.goals.types import VerifyResult
 
-            from . import watches
+            from . import prices, watches
             from .client import call
             try:
                 credits = (await call("GET", "/my/agent")).get("credits", 0)
+                ships = await call("GET", "/my/ships", params={"limit": 20})
             except Exception as e:  # noqa: BLE001
-                return VerifyResult(False, f"could not read credits: {e}", "")
+                return VerifyResult(False, f"could not read agent/fleet: {e}", "")
+            # Cargo values off the system price map (host-free sqlite read, no API call):
+            # a good with no live buyer values at 0, so stranded cargo reads as a drop.
+            # A cold/thin map degrades cleanly — unmapped goods → 0, and since the mark
+            # ratchets from live treasury a uniformly-cold map lifts the mark and the
+            # line together (and a first reading only sets the mark, never trips).
+            system = ships[0].get("nav", {}).get("systemSymbol") if ships else None
+            sell = watches.sell_index(prices.price_map(system)) if system else {}
+            cargo = watches.cargo_value(ships, sell)
+            worth = watches.treasury_worth(credits, ships, sell)
             frac = float((spec.get("args") or {}).get("frac", 0.5))
             st = watches.load_state()
-            tripped, hw = watches.drawdown(credits, st.get("high_water"), frac)
+            tripped, hw = watches.drawdown(worth, st.get("high_water"), frac)
             if hw != st.get("high_water"):
                 st["high_water"] = hw
                 watches.save_state(st)
-            return VerifyResult(tripped, f"credits {credits:,} vs high-water {hw:,} (frac {frac})",
-                                str(credits))
+            return VerifyResult(
+                tripped,
+                f"treasury {worth:,} (credits {credits:,} + cargo {cargo:,}) "
+                f"vs high-water {hw:,} (frac {frac})", str(worth))
 
         registry.register_goal_verifier("spacetraders:drawdown", _verify_drawdown)
 
