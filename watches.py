@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -56,12 +57,20 @@ _STATE_FILE = "spacetraders_watch_state.json"
 # ── persisted watch state (high-water mark, reset epoch) ────────────────────────────
 
 def _state_path() -> Path:
-    """Agent-scoped state file (same home as spacetraders_knobs.json / _plan.json)."""
+    """Agent-scoped state file (same home as spacetraders_knobs.json / _plan.json).
+
+    The fallback MUST match plan.py/knobs.py exactly: on the live host the
+    ``graph.config_io`` import can fail (bundled-app module layout), and the old
+    cwd-relative ``Path("config")`` fallback pointed at ``/config`` (app cwd is /) —
+    every watch-state write silently failed for months. That one divergence disabled
+    drawdown's high-water, reset's epoch baseline, engine-stopped's clock, and the
+    gate rung's cargo provenance in one stroke."""
     try:
         from graph.config_io import SECRETS_YAML_PATH   # the scoped, per-agent config dir
         return Path(SECRETS_YAML_PATH).parent / _STATE_FILE
-    except Exception:  # noqa: BLE001 — host-free (tests): fall back to cwd
-        return Path("config") / _STATE_FILE
+    except Exception:  # noqa: BLE001 — outside the host (tests / bundled app)
+        base = os.environ.get("PROTOAGENT_CONFIG_DIR") or str(Path.home() / ".protoagent")
+        return Path(base) / _STATE_FILE
 
 
 def load_state() -> dict:
@@ -80,7 +89,9 @@ def save_state(st: dict) -> None:
         tmp.write_text(json.dumps(st))     # real file (a torn read would silently reset
         tmp.replace(p)                     # the high-water mark / reset baseline)
     except Exception:  # noqa: BLE001 — state is advisory; never break a verifier over it
-        log.debug("[spacetraders] watch state save failed", exc_info=True)
+        # WARNING, not debug: a silently-dead state layer disabled four tripwires and
+        # the gate rung's provenance for months — a failed write must be visible.
+        log.warning("[spacetraders] watch state save FAILED at %s", _state_path(), exc_info=True)
 
 
 def clear_epoch_state() -> None:

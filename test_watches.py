@@ -397,3 +397,24 @@ def test_reconcile_deployment_without_a_mark_or_spend_is_a_noop(tmp_path, monkey
     assert W.load_state()["high_water"] == 100_000
     W.reconcile_deployment(9_999_999)          # over-spend floors at 0 (ratchet self-heals)
     assert W.load_state()["high_water"] == 0
+
+
+def test_state_path_fallback_matches_plan_and_knobs_not_cwd(monkeypatch, tmp_path):
+    # The live host imports graph.config_io ONLY sometimes (bundled-app layout); the
+    # fallback used to be cwd-relative "config/" — with app cwd=/ every state write
+    # silently failed for months, disabling drawdown/reset/engine-stopped/gate
+    # provenance in one stroke. The fallback must be the SAME per-agent home
+    # plan.py/knobs.py use (PROTOAGENT_CONFIG_DIR, else ~/.protoagent).
+    import plan as P
+    monkeypatch.setenv("PROTOAGENT_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setitem(__import__("sys").modules, "graph.config_io", None)  # force fallback
+    wp, pp = W._state_path(), P._state_path()
+    # knobs.py uses the identical fallback expression but can't import bare (relative
+    # imports); plan.py is the parity witness for the shared per-agent home.
+    assert wp.parent == pp.parent == tmp_path
+    assert not str(wp).startswith("config/")
+
+    # And a write through save_state actually lands there and reads back.
+    W.save_state({"probe": 1})
+    assert W.load_state() == {"probe": 1}
+    assert (tmp_path / "spacetraders_watch_state.json").exists()
