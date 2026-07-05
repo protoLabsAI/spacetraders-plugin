@@ -2286,9 +2286,53 @@ def _engine():
     return _ENGINE
 
 
+# ── autopilot intent (v2.9) — survives module reload / app restart so the fleet-engine
+# surface can RESUME a running autopilot the reload interrupted, but NEVER auto-start one
+# the operator deliberately stopped. Persisted in the watch-state file (the proven
+# per-agent store); epoch-scoped, so a universe wipe drops it and st-reset's recovery
+# playbook is what re-starts the engine on the fresh epoch (not a blind resume before a
+# fleet exists). The intent tracks OPERATOR/agent decisions only — a lifecycle stop
+# (reload/shutdown) leaves it untouched, which is the whole point.
+def _set_autopilot_intent(wanted: bool) -> None:
+    # The failure modes are asymmetric: a lost START-write (intent stays absent → no resume)
+    # is safe, but a lost STOP-write leaves the flag True and a later reload would RESURRECT
+    # a deliberately-stopped engine — the one thing this feature must never do. save_state
+    # RETURNS whether it landed (it never raises; the swallow-and-WARN is deliberate), so we
+    # gate on BOTH the write-success bool AND a read-back, retry once, and on a persistent
+    # failure to CLEAR delete the key (absence reads as not-wanted → safe). If even the
+    # delete can't persist — a totally dead state layer (ENOSPC / read-only mount) — the flag
+    # is genuinely stuck and a reload MAY resume a stopped engine: a rare, recoverable
+    # annoyance (the operator re-stops it). You can't clear a flag on a dead disk; the best
+    # we can do is make that LOUD, not silent (the WARN below is now reachable — the old
+    # code hung it off an exception save_state never throws, so it never fired).
+    from . import watches as _W
+    for _ in range(2):
+        st = _W.load_state()
+        st["autopilot_wanted"] = bool(wanted)
+        if _W.save_state(st) and bool(_W.load_state().get("autopilot_wanted")) == bool(wanted):
+            return
+    if not wanted:
+        st = _W.load_state()
+        st.pop("autopilot_wanted", None)
+        if not _W.save_state(st) or _W.load_state().get("autopilot_wanted"):
+            _LOG.append("WARN: could not clear autopilot intent (dead state layer) — a reload "
+                        "may resume the engine; stop it again after any restart")
+
+
+def autopilot_intended() -> bool:
+    """True iff the operator/agent last START-ed the autopilot (and hasn't stopped it) —
+    the flag the surface consults to decide whether a reload/restart should RESUME it."""
+    try:
+        from . import watches as _W
+        return bool(_W.load_state().get("autopilot_wanted"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def request_stop() -> None:
     """Wind the engine down gracefully after the current window (no re-kick) — called by the
     plugin's goal on_achieved hook when the operator's target is reached."""
+    _set_autopilot_intent(False)   # a goal-achieved wind-down is a DELIBERATE stop — don't resume
     _engine().request_stop()
     E.emit("engine_stopped", {"reason": "goal achieved — winding down after this window"})
 
@@ -2296,6 +2340,11 @@ def request_stop() -> None:
 def start_ops(minutes: float) -> str:
     set_knob("window_minutes", minutes)   # seed the knob so st_report/st_tune agree
     _LOG.clear()
+    # Record intent BEFORE the idempotency guard: calling st_autopilot_start on an
+    # ALREADY-running engine must still (re)assert "operator wants it running" — otherwise
+    # the intent can never be repaired while the engine is up (e.g. after an epoch recovery
+    # that kept it running), and the next restart wouldn't resume.
+    _set_autopilot_intent(True)
     if "already running" in _engine().start():
         return "Fleet ops already running — check status before starting another."
     E.emit("engine_started", {"window_minutes": minutes})
@@ -2307,11 +2356,24 @@ def start_ops(minutes: float) -> str:
 
 
 def stop_ops() -> str:
+    _set_autopilot_intent(False)   # a DELIBERATE operator/agent stop — the surface won't resume it
     if _ENGINE is None or not _engine().running():
         return "No fleet ops running."
     _engine().stop()
     E.emit("engine_stopped", {"reason": "stopped by operator/agent"})
     return "Stopping fleet ops."
+
+
+def lifecycle_stop() -> None:
+    """Stop the engine task for a server shutdown / plugin reload WITHOUT touching the
+    operator's intent — so the fleet-engine surface can resume it on the next start if it
+    was running. Distinct from stop_ops() (a deliberate operator stop, which clears intent):
+    a reload must not read as 'the operator turned it off'. Best-effort; never raises."""
+    try:
+        if _ENGINE is not None and _engine().running():
+            _engine().stop()
+    except Exception:  # noqa: BLE001 — shutdown must not raise
+        pass
 
 
 def ops_status() -> dict:

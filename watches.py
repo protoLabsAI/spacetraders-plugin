@@ -89,17 +89,22 @@ def load_state() -> dict:
         return {}
 
 
-def save_state(st: dict) -> None:
+def save_state(st: dict) -> bool:
+    """Persist state atomically. Returns True iff it landed — callers that must KNOW
+    (e.g. clearing the autopilot-resume intent, where a silent failure would resurrect a
+    stopped engine) check the bool; advisory callers ignore it, exactly as before."""
     try:
         p = _state_path()
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(".json.tmp")   # atomic: a mid-write crash can't corrupt the
         tmp.write_text(json.dumps(st))     # real file (a torn read would silently reset
         tmp.replace(p)                     # the high-water mark / reset baseline)
+        return True
     except Exception:  # noqa: BLE001 — state is advisory; never break a verifier over it
         # WARNING, not debug: a silently-dead state layer disabled four tripwires and
         # the gate rung's provenance for months — a failed write must be visible.
         log.warning("[spacetraders] watch state save FAILED at %s", _state_path(), exc_info=True)
+        return False
 
 
 def clear_epoch_state() -> None:
@@ -110,6 +115,11 @@ def clear_epoch_state() -> None:
     stamped gate cargo must not draft carriers in the new universe) but KEEP the new
     reset epoch (the reset watch just learned it)."""
     st = load_state()
+    # NOTE: 'autopilot_wanted' is deliberately NOT dropped here. A universe wipe is survived
+    # by the RUNNING engine (its window hits 4113 → _recover re-registers and the watchdog
+    # keeps it running in the new epoch) — clearing the intent would desync it (engine up,
+    # intent says don't-resume) and silently break the resume after the next restart. The
+    # operator still wants it running post-wipe, so the intent rightly persists across epochs.
     for k in ("high_water", "capital_over_floor_since", "last_deployment",
               "gate_wp_seen", "gate_goods_seen", "gate_cargo"):
         st.pop(k, None)
