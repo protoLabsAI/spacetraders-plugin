@@ -80,7 +80,7 @@ class _SurfaceCapturingRegistry(testkit.FakeRegistry):
         self.surface_specs[name] = (start, stop)
 
 
-def test_fleet_surface_start_arms_the_tripwires(pkg, monkeypatch):
+def test_fleet_surface_start_arms_the_tripwires(pkg, monkeypatch, tmp_path):
     import importlib
 
     r = _SurfaceCapturingRegistry({"token": "", "account_token": "", "call_sign": "", "faction": ""})
@@ -90,6 +90,11 @@ def test_fleet_surface_start_arms_the_tripwires(pkg, monkeypatch):
     # A host restart while the engine is stopped must re-arm the suite: the host keeps
     # watches in memory only, and st-engine-stopped exists for exactly that state.
     watches = importlib.import_module(f"{pkg.__name__}.watches")
+    # Isolate the on-disk state to an EMPTY tmp file: with no autopilot_wanted intent
+    # persisted, surface start arms once and does NOT resume ops (v2.9 resume only fires
+    # when the operator intent survives). Without this the test reads the real machine
+    # state file and double-arms whenever a live autopilot_wanted=True is present.
+    monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "state.json")
     armed = []
     monkeypatch.setattr(watches, "arm_all", lambda *a, **kw: armed.append(True) or {})
     asyncio.run(start())
@@ -302,7 +307,11 @@ def test_reset_verifier_baselines_then_trips_and_rolls_epoch(pkg, reg, tmp_path,
     watches = importlib.import_module(f"{pkg.__name__}.watches")
     client = importlib.import_module(f"{pkg.__name__}.client")
     monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "state.json")
-    watches.save_state({"high_water": 99_000})     # epoch-scoped state that must not survive
+    # epoch-scoped state (high_water) must NOT survive a wipe; the cross-epoch resume
+    # intent (autopilot_wanted, v2.9) MUST — the old code replaced the whole state dict
+    # and wiped it (found live at the 2026-07-05 wipe: engine survived but a restart
+    # afterward would not have resumed).
+    watches.save_state({"high_water": 99_000, "autopilot_wanted": True})
     verify = reg.verifiers["spacetraders:reset_detected"]
 
     monkeypatch.setattr(client, "call", _fake_call({"GET /": {"resetDate": "2026-06-27"}}))
@@ -311,8 +320,10 @@ def test_reset_verifier_baselines_then_trips_and_rolls_epoch(pkg, reg, tmp_path,
     monkeypatch.setattr(client, "call", _fake_call({"GET /": {"resetDate": "2026-07-04"}}))
     res = asyncio.run(verify({"args": {}}, None))
     assert res.met is True and res.evidence == "2026-07-04"
-    st = watches.load_state()                      # epoch rolled; high-water dropped with it
-    assert st == {"reset_date": "2026-07-04"}
+    st = watches.load_state()
+    assert st.get("reset_date") == "2026-07-04"        # epoch rolled
+    assert "high_water" not in st                       # epoch-scoped: dropped with the wipe
+    assert st.get("autopilot_wanted") is True           # cross-epoch: resume intent SURVIVES
 
     res = asyncio.run(verify({"args": {}}, None))  # same epoch again → no re-trip storm
     assert res.met is False
