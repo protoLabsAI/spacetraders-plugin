@@ -141,26 +141,36 @@ def test_start_while_already_running_still_records_intent(mods, monkeypatch):
     assert fleet.autopilot_intended() is True            # repaired despite the idempotency guard
 
 
-def test_stop_write_failure_falls_back_to_absent_not_stuck_true(mods, monkeypatch):
-    # Safety: a failed CLEAR must never leave the flag True (a reload would resurrect a
-    # stopped engine). When save can't persist False, the fallback DELETES the key —
-    # absence reads as not-wanted → no resume.
+def test_transient_stop_write_failure_falls_back_to_key_deletion(mods, monkeypatch):
+    # A TRANSIENT failure on the clear path: the retry-loop writes of `False` don't land,
+    # but the delete-fallback's write does. The key-deletion makes it read not-wanted → safe.
     fleet, watches = mods
     fleet._set_autopilot_intent(True)
     assert fleet.autopilot_intended() is True
-    # A save that refuses to write True-back (simulating a partial/failing write on the
-    # clear path); the fallback pop must still make it read False.
     real_save = watches.save_state
     calls = {"n": 0}
 
     def flaky_save(st):
         calls["n"] += 1
-        # First two saves (the retry loop's writes) drop the key silently instead of
-        # persisting wanted=... — i.e. the write never lands as True.
         if calls["n"] <= 2 and st.get("autopilot_wanted") is False:
-            return  # swallow — nothing persisted, read-back will still show the old True
-        real_save(st)
+            return False   # the two retry-loop clear-writes fail to persist
+        return real_save(st)   # the delete-fallback write lands
 
     monkeypatch.setattr(watches, "save_state", flaky_save)
     fleet._set_autopilot_intent(False)
-    assert fleet.autopilot_intended() is False           # fell back to key-deletion → safe
+    assert fleet.autopilot_intended() is False           # deletion fallback → safe
+
+
+def test_persistent_dead_disk_leaves_flag_but_warns_loud(mods, monkeypatch):
+    # The honest residual: a TOTALLY dead state layer (every save returns False) can't clear
+    # the flag — you can't write to a dead disk. The flag stays True (a reload MAY resume,
+    # recoverable), but the failure is now LOUD in the engine log, not silent (the whole
+    # point of save_state returning a bool + the reachable WARN).
+    fleet, watches = mods
+    fleet._set_autopilot_intent(True)
+    assert fleet.autopilot_intended() is True
+    fleet._LOG.clear()
+    monkeypatch.setattr(watches, "save_state", lambda st: False)   # every write fails
+    fleet._set_autopilot_intent(False)
+    assert fleet.autopilot_intended() is True             # honest: can't clear a dead disk
+    assert any("could not clear autopilot intent" in m for m in fleet._LOG)   # but LOUD

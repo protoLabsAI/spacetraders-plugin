@@ -2294,30 +2294,29 @@ def _engine():
 # fleet exists). The intent tracks OPERATOR/agent decisions only — a lifecycle stop
 # (reload/shutdown) leaves it untouched, which is the whole point.
 def _set_autopilot_intent(wanted: bool) -> None:
-    # Write, then READ BACK and retry once. The failure modes are asymmetric: a lost
-    # start-write (intent stays absent → no resume) is safe, but a lost STOP-write leaves
-    # the flag True and a later reload would RESURRECT a deliberately-stopped engine — the
-    # one thing this feature must never do. The live host has a documented history of total
-    # silent state-write failure (see watches._state_path), so the clear direction can't be
-    # fire-and-forget: verify it landed, and on a persistent failure to clear, fall back to
-    # deleting the key entirely (absent reads as not-wanted → safe).
+    # The failure modes are asymmetric: a lost START-write (intent stays absent → no resume)
+    # is safe, but a lost STOP-write leaves the flag True and a later reload would RESURRECT
+    # a deliberately-stopped engine — the one thing this feature must never do. save_state
+    # RETURNS whether it landed (it never raises; the swallow-and-WARN is deliberate), so we
+    # gate on BOTH the write-success bool AND a read-back, retry once, and on a persistent
+    # failure to CLEAR delete the key (absence reads as not-wanted → safe). If even the
+    # delete can't persist — a totally dead state layer (ENOSPC / read-only mount) — the flag
+    # is genuinely stuck and a reload MAY resume a stopped engine: a rare, recoverable
+    # annoyance (the operator re-stops it). You can't clear a flag on a dead disk; the best
+    # we can do is make that LOUD, not silent (the WARN below is now reachable — the old
+    # code hung it off an exception save_state never throws, so it never fired).
     from . import watches as _W
-    for attempt in range(2):
-        try:
-            st = _W.load_state()
-            st["autopilot_wanted"] = bool(wanted)
-            _W.save_state(st)
-            if bool(_W.load_state().get("autopilot_wanted")) == bool(wanted):
-                return
-        except Exception:  # noqa: BLE001 — never break start/stop over intent I/O
-            pass
-    if not wanted:   # couldn't persist a CLEAR — make absence the fallback (fail safe = no resume)
-        try:
-            st = _W.load_state()
-            st.pop("autopilot_wanted", None)
-            _W.save_state(st)
-        except Exception:  # noqa: BLE001 — triple write failure; surface it in the engine log
-            _LOG.append("WARN: could not clear autopilot intent — a reload may resume it")
+    for _ in range(2):
+        st = _W.load_state()
+        st["autopilot_wanted"] = bool(wanted)
+        if _W.save_state(st) and bool(_W.load_state().get("autopilot_wanted")) == bool(wanted):
+            return
+    if not wanted:
+        st = _W.load_state()
+        st.pop("autopilot_wanted", None)
+        if not _W.save_state(st) or _W.load_state().get("autopilot_wanted"):
+            _LOG.append("WARN: could not clear autopilot intent (dead state layer) — a reload "
+                        "may resume the engine; stop it again after any restart")
 
 
 def autopilot_intended() -> bool:

@@ -89,17 +89,22 @@ def load_state() -> dict:
         return {}
 
 
-def save_state(st: dict) -> None:
+def save_state(st: dict) -> bool:
+    """Persist state atomically. Returns True iff it landed — callers that must KNOW
+    (e.g. clearing the autopilot-resume intent, where a silent failure would resurrect a
+    stopped engine) check the bool; advisory callers ignore it, exactly as before."""
     try:
         p = _state_path()
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(".json.tmp")   # atomic: a mid-write crash can't corrupt the
         tmp.write_text(json.dumps(st))     # real file (a torn read would silently reset
         tmp.replace(p)                     # the high-water mark / reset baseline)
+        return True
     except Exception:  # noqa: BLE001 — state is advisory; never break a verifier over it
         # WARNING, not debug: a silently-dead state layer disabled four tripwires and
         # the gate rung's provenance for months — a failed write must be visible.
         log.warning("[spacetraders] watch state save FAILED at %s", _state_path(), exc_info=True)
+        return False
 
 
 def clear_epoch_state() -> None:
