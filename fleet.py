@@ -2251,10 +2251,32 @@ async def _stalled() -> bool:
         return False
 
 
+# Re-register backoff for riding out a universe wipe. SpaceTraders 503s ("rebuilding") on
+# /register for the first minutes after a reset. on_crash gets exactly ONE shot per crash —
+# the supervisor won't re-invoke it until the runner runs again (graph/supervisor.py: the
+# `recovered` latch), and the runner can't run without a fresh token — so a single failed
+# re-register would strand the engine on a dead token. Retry IN PLACE across the rebuild
+# window instead. First delay is 0 (a server that's already back recovers with no wait).
+# ~9 min total covers an observed wipe (2026-07-05: server back within ~6 min).
+_RESET_REREGISTER_BACKOFF = (0.0, 15.0, 30.0, 45.0, 60.0, 90.0, 90.0, 90.0, 90.0)
+
+
+def _reset_recovery_terminal(status: str) -> bool:
+    """A re-register failure that retrying can't fix — the operator must act: the call sign is
+    already claimed this cycle, or no account token / call sign is configured. Everything else
+    (a 503 while the universe rebuilds, a network blip) is transient and worth another try."""
+    s = status.lower()
+    return ("already claimed" in s or "no account token" in s
+            or "no call sign" in s or "can't auto-recover" in s)
+
+
 async def _recover(result) -> bool:
-    """on_crash: a universe reset (4113) kills the token — re-register the call sign once for a
-    fresh token, then let the supervisor re-kick. Any other crash → re-kick. An unrecoverable
-    reset (no account token / call sign claimed) → return False so the supervisor stops the storm."""
+    """on_crash: a universe reset (4113) kills the token — re-register the call sign for a fresh
+    token, then let the supervisor re-kick. Any other crash → re-kick. The server 503s while it
+    rebuilds the universe, so retry the re-register across that window (bounded backoff) — a
+    single failed try would strand the engine on a dead token, because the supervisor gives
+    on_crash only one shot per crash. Give up (return False → supervisor stops the storm) only
+    on a TERMINAL failure (call sign claimed / unconfigured) or after the retry budget."""
     err = (result or {}).get("error") or ""
     if "4113" in err or "reset_date" in err:
         from . import plan as _plan
@@ -2263,15 +2285,25 @@ async def _recover(result) -> bool:
         # recovery would only re-kick into the same wall; a later window rebuilds the plan fresh).
         # The learned-route memory (routes.py) survives the wipe; the per-reset plan does not.
         _plan.clear()
-        try:
-            status = await C.recover_from_reset()
-        except Exception as e:  # noqa: BLE001
-            status = f"reset recovery errored: {e}"
-        _record(f"universe reset — {status}")
-        recovered = status.startswith("re-registered")
-        if recovered:
-            E.emit("reset_recovered", {"status": status})
-        return recovered
+        status = ""
+        n = len(_RESET_REREGISTER_BACKOFF)
+        for i, delay in enumerate(_RESET_REREGISTER_BACKOFF):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                status = await C.recover_from_reset()
+            except Exception as e:  # noqa: BLE001
+                status = f"reset recovery errored: {e}"
+            if status.startswith("re-registered"):
+                _record(f"universe reset — {status}")
+                E.emit("reset_recovered", {"status": status})
+                return True
+            if _reset_recovery_terminal(status):
+                _record(f"universe reset — UNRECOVERABLE: {status}")
+                return False
+            _record(f"universe reset — server still rebuilding (try {i + 1}/{n}), retrying: {status}")
+        _record(f"universe reset — re-register still failing after {n} tries; stopping ({status})")
+        return False
     return True
 
 
