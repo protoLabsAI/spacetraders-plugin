@@ -598,13 +598,26 @@ def register(registry) -> None:
         # subclass to keep the arming wiring asserted.)
         from . import watches
         watches.arm_all()
-        log.info("[spacetraders] fleet-engine surface ready (autopilot starts on demand; "
-                 "tripwires armed)")
+        # RESUME the autopilot if the operator had it running when a reload/restart
+        # interrupted it (v2.9). The intent is persisted (fleet.autopilot_intended),
+        # so a plugin reload — which STOPS the engine via _fleet_surface_stop — no
+        # longer strands it stopped needing a manual st_autopilot_start. A deliberate
+        # operator stop cleared the intent, so this never auto-starts against their will.
+        if fleet.autopilot_intended():
+            try:
+                fleet.start_ops(fleet.KNOBS.get("window_minutes") or 30.0)
+                log.info("[spacetraders] fleet-engine surface ready — RESUMED autopilot "
+                         "(operator intent survived the reload); tripwires armed")
+            except Exception:  # noqa: BLE001 — a failed resume must not break boot
+                log.exception("[spacetraders] autopilot resume failed; start manually")
+        else:
+            log.info("[spacetraders] fleet-engine surface ready (autopilot starts on demand; "
+                     "tripwires armed)")
 
     async def _fleet_surface_stop() -> None:
         try:
-            fleet.stop_ops()
-            log.info("[spacetraders] fleet engine stopped cleanly on shutdown")
+            fleet.lifecycle_stop()   # stop the task, KEEP the intent — resume on next start
+            log.info("[spacetraders] fleet engine stopped for shutdown/reload (intent kept)")
         except Exception:  # noqa: BLE001 — shutdown must not raise
             pass
 

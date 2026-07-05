@@ -111,7 +111,7 @@ def clear_epoch_state() -> None:
     reset epoch (the reset watch just learned it)."""
     st = load_state()
     for k in ("high_water", "capital_over_floor_since", "last_deployment",
-              "gate_wp_seen", "gate_goods_seen", "gate_cargo"):
+              "gate_wp_seen", "gate_goods_seen", "gate_cargo", "autopilot_wanted"):
         st.pop(k, None)
     save_state(st)
 
