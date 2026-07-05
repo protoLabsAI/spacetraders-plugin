@@ -2294,13 +2294,30 @@ def _engine():
 # fleet exists). The intent tracks OPERATOR/agent decisions only — a lifecycle stop
 # (reload/shutdown) leaves it untouched, which is the whole point.
 def _set_autopilot_intent(wanted: bool) -> None:
-    try:
-        from . import watches as _W
-        st = _W.load_state()
-        st["autopilot_wanted"] = bool(wanted)
-        _W.save_state(st)
-    except Exception:  # noqa: BLE001 — intent is advisory; never break start/stop over it
-        pass
+    # Write, then READ BACK and retry once. The failure modes are asymmetric: a lost
+    # start-write (intent stays absent → no resume) is safe, but a lost STOP-write leaves
+    # the flag True and a later reload would RESURRECT a deliberately-stopped engine — the
+    # one thing this feature must never do. The live host has a documented history of total
+    # silent state-write failure (see watches._state_path), so the clear direction can't be
+    # fire-and-forget: verify it landed, and on a persistent failure to clear, fall back to
+    # deleting the key entirely (absent reads as not-wanted → safe).
+    from . import watches as _W
+    for attempt in range(2):
+        try:
+            st = _W.load_state()
+            st["autopilot_wanted"] = bool(wanted)
+            _W.save_state(st)
+            if bool(_W.load_state().get("autopilot_wanted")) == bool(wanted):
+                return
+        except Exception:  # noqa: BLE001 — never break start/stop over intent I/O
+            pass
+    if not wanted:   # couldn't persist a CLEAR — make absence the fallback (fail safe = no resume)
+        try:
+            st = _W.load_state()
+            st.pop("autopilot_wanted", None)
+            _W.save_state(st)
+        except Exception:  # noqa: BLE001 — triple write failure; surface it in the engine log
+            _LOG.append("WARN: could not clear autopilot intent — a reload may resume it")
 
 
 def autopilot_intended() -> bool:
@@ -2324,9 +2341,13 @@ def request_stop() -> None:
 def start_ops(minutes: float) -> str:
     set_knob("window_minutes", minutes)   # seed the knob so st_report/st_tune agree
     _LOG.clear()
+    # Record intent BEFORE the idempotency guard: calling st_autopilot_start on an
+    # ALREADY-running engine must still (re)assert "operator wants it running" — otherwise
+    # the intent can never be repaired while the engine is up (e.g. after an epoch recovery
+    # that kept it running), and the next restart wouldn't resume.
+    _set_autopilot_intent(True)
     if "already running" in _engine().start():
         return "Fleet ops already running — check status before starting another."
-    _set_autopilot_intent(True)   # the operator wants it running — resume it across reloads
     E.emit("engine_started", {"window_minutes": minutes})
     E.navigate("fleet")   # flip the console to the Fleet dashboard (ADR 0044)
     from . import watches

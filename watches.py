@@ -110,8 +110,13 @@ def clear_epoch_state() -> None:
     stamped gate cargo must not draft carriers in the new universe) but KEEP the new
     reset epoch (the reset watch just learned it)."""
     st = load_state()
+    # NOTE: 'autopilot_wanted' is deliberately NOT dropped here. A universe wipe is survived
+    # by the RUNNING engine (its window hits 4113 → _recover re-registers and the watchdog
+    # keeps it running in the new epoch) — clearing the intent would desync it (engine up,
+    # intent says don't-resume) and silently break the resume after the next restart. The
+    # operator still wants it running post-wipe, so the intent rightly persists across epochs.
     for k in ("high_water", "capital_over_floor_since", "last_deployment",
-              "gate_wp_seen", "gate_goods_seen", "gate_cargo", "autopilot_wanted"):
+              "gate_wp_seen", "gate_goods_seen", "gate_cargo"):
         st.pop(k, None)
     save_state(st)
 

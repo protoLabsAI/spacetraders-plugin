@@ -115,10 +115,52 @@ def test_goal_achieved_winddown_clears_intent(mods, monkeypatch):
     assert fleet.autopilot_intended() is False
 
 
-def test_epoch_reset_drops_the_intent(mods):
-    # Post-wipe the resume must NOT fire before st-reset recovery rebuilds the fleet.
+def test_intent_survives_epoch_reset(mods):
+    # The RUNNING engine survives a wipe (window 4113 → _recover keeps it up in the new
+    # epoch WITHOUT calling start_ops). Clearing the intent would desync — engine running,
+    # intent says don't-resume — and silently break the resume after the next restart. So
+    # the operator's "keep it running" intent must persist across the wipe.
     fleet, watches = mods
     fleet._set_autopilot_intent(True)
     watches.save_state({**watches.load_state(), "reset_date": "2026-06-28"})
     watches.clear_epoch_state()
+    assert fleet.autopilot_intended() is True            # survives the wipe (unlike treasury state)
+
+
+def test_start_while_already_running_still_records_intent(mods, monkeypatch):
+    # Intent is set BEFORE the "already running" guard, so calling st_autopilot_start on a
+    # live engine (re)asserts the intent — the only way to repair it while the engine is up
+    # (e.g. after an epoch recovery that kept it running). Without this the next restart
+    # wouldn't resume.
+    fleet, _ = mods
+    eng = _wire_engine(fleet, monkeypatch)
+    eng._running = True                                  # already running, intent not yet set
     assert fleet.autopilot_intended() is False
+    out = fleet.start_ops(30.0)
+    assert "already running" in out
+    assert fleet.autopilot_intended() is True            # repaired despite the idempotency guard
+
+
+def test_stop_write_failure_falls_back_to_absent_not_stuck_true(mods, monkeypatch):
+    # Safety: a failed CLEAR must never leave the flag True (a reload would resurrect a
+    # stopped engine). When save can't persist False, the fallback DELETES the key —
+    # absence reads as not-wanted → no resume.
+    fleet, watches = mods
+    fleet._set_autopilot_intent(True)
+    assert fleet.autopilot_intended() is True
+    # A save that refuses to write True-back (simulating a partial/failing write on the
+    # clear path); the fallback pop must still make it read False.
+    real_save = watches.save_state
+    calls = {"n": 0}
+
+    def flaky_save(st):
+        calls["n"] += 1
+        # First two saves (the retry loop's writes) drop the key silently instead of
+        # persisting wanted=... — i.e. the write never lands as True.
+        if calls["n"] <= 2 and st.get("autopilot_wanted") is False:
+            return  # swallow — nothing persisted, read-back will still show the old True
+        real_save(st)
+
+    monkeypatch.setattr(watches, "save_state", flaky_save)
+    fleet._set_autopilot_intent(False)
+    assert fleet.autopilot_intended() is False           # fell back to key-deletion → safe
