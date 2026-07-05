@@ -1158,15 +1158,77 @@ async def _best_trade_route(system: str, market_wps: list, rank: int = 0) -> dic
     return ranked[min(rank, len(ranked) - 1)]
 
 
+async def _clear_stranded_hold(sym: str, system: str, *, log=None) -> bool:
+    """Free a trader parked with cargo no local market bought — the stranded-full gap that
+    left a hauler dead ~1h live (issue #55). Called ONLY from _trade_loop's no-route branch,
+    so it never pre-empts a real run. Sells the biggest stranded stack at the NEAREST in-system
+    market that buys it, accepting sub-margin — freeing the ship beats hoarding dead capital.
+    Guards: never act mid-flight; NEVER liquidate contract-deliver cargo (a stuck contract lead
+    reaches _trade_loop still holding its haul — /my/contracts is the authoritative signal, and
+    an unreadable list protects EVERYTHING, fail-safe); an unproven buyer scan (T._good_markets
+    raises) or a provably-empty buyer set leaves the cargo aboard — #55 SELLS stranded cargo, it
+    never jettisons (that proof-gated destruction is the mining loop's job, not this). At most one
+    side-trip per window. Returns True iff it sold, so the caller can look for a route again."""
+    try:
+        s = await _ship(sym)
+    except C.SpaceTradersError:
+        return False
+    if s["nav"]["status"] == "IN_TRANSIT":
+        return False
+    here = s["nav"]["waypointSymbol"]
+    held = {i["symbol"]: i["units"] for i in s["cargo"]["inventory"] if i["units"] > 0}
+    if not held:
+        return False
+    try:
+        contracts = await C.call("GET", "/my/contracts")
+    except C.SpaceTradersError:
+        return False        # can't prove it isn't contract cargo → protect everything
+    protected = {d.get("tradeSymbol") for c in contracts
+                 if c.get("accepted") and not c.get("fulfilled")
+                 for d in (c.get("terms", {}).get("deliver") or [])}
+    # Biggest non-protected stack first — the one side-trip should recover the most cargo.
+    for good in sorted(held, key=held.get, reverse=True):
+        if good in protected:
+            continue
+        try:
+            _, sellers = await T._good_markets(system, good)   # importers/exchangers pay
+        except C.SpaceTradersError:
+            continue        # unproven scan — leave it aboard, retry next window
+        sellers = [w for w in sellers if w != here]            # 'here' already refused it
+        if not sellers:
+            continue        # proven no in-system buyer — hold it (never jettison)
+        target = sellers[0]
+        if len(sellers) > 1:                                   # nearest — don't cross the system
+            try:
+                dists = [(await T._distance(system, here, w), w) for w in sellers]
+                target = min(dists)[1]
+            except C.SpaceTradersError:
+                pass
+        if log:
+            log(f"{sym}: stranded {held[good]}×{good} at {here} — repositioning to {target} to "
+                f"sell (issue #55)")
+        if not await travel_to(sym, target, log=log):
+            continue        # too far to auto-DRIFT — leave aboard, try again next window
+        await C.call("POST", f"/my/ships/{sym}/dock")
+        sold, _ = await _sell(sym, good, held[good], log=log)
+        return bool(sold)
+    return False
+
+
 async def _trade_loop(sym: str, deadline: float, system: str, market_wps: list,
                       *, rank: int = 0, log=None) -> str:
     """A cargo ship: run a profitable arbitrage route (its diversify ``rank``), re-evaluating
     each round so it adapts when a market saturates. job_trade is spread-guarded + sized to
     the sink's tradeVolume (no loss legs, no self-crash)."""
     runs = 0
+    cleared = False                           # one stranded-hold rescue per window (issue #55)
     while _now() < deadline:
         route = await _best_trade_route(system, market_wps, rank=rank)
         if not route:
+            if not cleared:                   # nothing profitable AND maybe parked full — free it
+                cleared = True
+                if await _clear_stranded_hold(sym, system, log=log):
+                    continue                  # hold freed — re-check for a route we can now buy
             await asyncio.sleep(15)           # wait for probes to scout a profitable spread
             continue
         res = await job_trade(sym, route["good"], route["buy_at"], route["sell_at"],
