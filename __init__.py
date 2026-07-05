@@ -227,7 +227,14 @@ def register(registry) -> None:
             st = watches.load_state()
             changed, epoch = watches.reset_changed(server, st.get("reset_date"))
             if epoch and (changed or "reset_date" not in st):
-                watches.save_state({"reset_date": epoch})   # new epoch: drop epoch-scoped state
+                # Record the new epoch, then drop the EPOCH-SCOPED keys via clear_epoch_state
+                # — which preserves cross-epoch keys like autopilot_wanted (the v2.9 resume
+                # intent). The old `save_state({"reset_date": epoch})` REPLACED the whole dict
+                # and silently wiped that intent at every wipe (found live 2026-07-05: the
+                # engine survived the reset but a restart afterward would no longer resume).
+                st["reset_date"] = epoch
+                watches.save_state(st)
+                watches.clear_epoch_state()
             return VerifyResult(changed, f"epoch {epoch or '?'} (known: {st.get('reset_date') or 'none'})",
                                 epoch)
 
