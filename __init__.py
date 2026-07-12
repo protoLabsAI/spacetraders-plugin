@@ -628,8 +628,27 @@ def register(registry) -> None:
         except Exception:  # noqa: BLE001 — shutdown must not raise
             pass
 
+    async def _fleet_surface_reload(_config) -> None:
+        # A config reload / plugin hot-update re-execs register() but the host does NOT re-run
+        # surface START (surfaces wire once at process init) — it calls THIS reload hook instead
+        # (_reload_plugin_surfaces). Without it a reload leaves the engine stopped, stranded:
+        # the "manually st_autopilot_start after every rollout" gap (#54). Mirror surface-start's
+        # resume so a running autopilot rides through a reload. Idempotent: start_ops no-ops if
+        # already running, arm_all replaces cleanly — so this is safe whether or not the reload
+        # actually interrupted the engine. (Takes effect once the surface handles are captured at
+        # a full boot; from then on every reload auto-resumes.)
+        from . import watches
+        watches.arm_all()
+        if fleet.autopilot_intended():
+            try:
+                fleet.start_ops(fleet.KNOBS.get("window_minutes") or 30.0)
+                log.info("[spacetraders] fleet-engine RESUMED after reload (operator intent "
+                         "survived); tripwires re-armed")
+            except Exception:  # noqa: BLE001 — a failed resume must not break the reload
+                log.exception("[spacetraders] autopilot resume-on-reload failed; start manually")
+
     registry.register_surface(_fleet_surface_start, stop=_fleet_surface_stop,
-                              name="spacetraders-fleet")
+                              reload=_fleet_surface_reload, name="spacetraders-fleet")
 
     # A2A card skills (v2.1, docs/sdk-round2.md) — advertised on the agent card so OTHER
     # agents (a portfolio commander over delegate_to, a sibling trader) consume this

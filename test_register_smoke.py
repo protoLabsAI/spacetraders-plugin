@@ -77,7 +77,7 @@ class _SurfaceCapturingRegistry(testkit.FakeRegistry):
     def register_surface(self, start, stop=None, name=None, reload=None) -> None:
         super().register_surface(start, stop=stop, name=name, reload=reload)
         self.surface_specs = getattr(self, "surface_specs", {})
-        self.surface_specs[name] = (start, stop)
+        self.surface_specs[name] = (start, stop, reload)
 
 
 def test_fleet_surface_start_arms_the_tripwires(pkg, monkeypatch, tmp_path):
@@ -85,7 +85,7 @@ def test_fleet_surface_start_arms_the_tripwires(pkg, monkeypatch, tmp_path):
 
     r = _SurfaceCapturingRegistry({"token": "", "account_token": "", "call_sign": "", "faction": ""})
     pkg.register(r)
-    start, _stop = r.surface_specs["spacetraders-fleet"]
+    start, _stop, _reload = r.surface_specs["spacetraders-fleet"]
 
     # A host restart while the engine is stopped must re-arm the suite: the host keeps
     # watches in memory only, and st-engine-stopped exists for exactly that state.
@@ -99,6 +99,48 @@ def test_fleet_surface_start_arms_the_tripwires(pkg, monkeypatch, tmp_path):
     monkeypatch.setattr(watches, "arm_all", lambda *a, **kw: armed.append(True) or {})
     asyncio.run(start())
     assert armed == [True]
+
+
+def test_fleet_surface_reload_resumes_autopilot_on_intent(pkg, monkeypatch, tmp_path):
+    # A hot-reload doesn't re-run surface START, so the resume that lives there never fired —
+    # the engine stayed stranded after every rollout (#54). The reload hook (called by the
+    # host's _reload_plugin_surfaces) must mirror the resume: arm the tripwires and, IF the
+    # operator intent survived, restart ops.
+    import importlib
+
+    r = _SurfaceCapturingRegistry({"token": "", "account_token": "", "call_sign": "", "faction": ""})
+    pkg.register(r)
+    _start, _stop, reload_cb = r.surface_specs["spacetraders-fleet"]
+    assert reload_cb is not None                         # a reload hook is registered (#54)
+
+    watches = importlib.import_module(f"{pkg.__name__}.watches")
+    fleet = importlib.import_module(f"{pkg.__name__}.fleet")
+    monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "state.json")
+    watches.save_state({"autopilot_wanted": True})       # operator had autopilot running
+    armed, resumed = [], []
+    monkeypatch.setattr(watches, "arm_all", lambda *a, **kw: armed.append(True) or {})
+    monkeypatch.setattr(fleet, "start_ops", lambda m: resumed.append(m) or "started")
+    asyncio.run(reload_cb({}))                            # host calls reload(new_config)
+    assert armed == [True]                               # tripwires re-armed
+    assert resumed and resumed[0]                        # autopilot RESUMED (not left stranded)
+
+
+def test_fleet_surface_reload_stays_quiet_without_intent(pkg, monkeypatch, tmp_path):
+    # A deliberate operator stop cleared the intent — a reload must NOT auto-start against it.
+    import importlib
+
+    r = _SurfaceCapturingRegistry({"token": "", "account_token": "", "call_sign": "", "faction": ""})
+    pkg.register(r)
+    _start, _stop, reload_cb = r.surface_specs["spacetraders-fleet"]
+
+    watches = importlib.import_module(f"{pkg.__name__}.watches")
+    fleet = importlib.import_module(f"{pkg.__name__}.fleet")
+    monkeypatch.setattr(watches, "_state_path", lambda: tmp_path / "state.json")   # empty → no intent
+    monkeypatch.setattr(watches, "arm_all", lambda *a, **kw: {})
+    resumed = []
+    monkeypatch.setattr(fleet, "start_ops", lambda m: resumed.append(m) or "started")
+    asyncio.run(reload_cb({}))
+    assert resumed == []                                 # never auto-starts a deliberately-stopped engine
 
 
 def _fake_call(responses: dict):
