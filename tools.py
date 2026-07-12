@@ -117,20 +117,27 @@ def _ship_line(s: dict) -> str:
 
 
 @tool
-async def st_register(symbol: str, faction: str = "COSMIC", account_token: str = "") -> str:
+async def st_register(symbol: str, faction: str = "", account_token: str = "") -> str:
     """Register a NEW SpaceTraders agent and save its token for all later calls.
 
     Needs an account token (from your spacetraders.io account) — pass it as
-    account_token, or set SPACETRADERS_ACCOUNT_TOKEN. Faction options include
-    COSMIC (default), GALACTIC, QUANTUM, DOMINION, ASTRO.
+    account_token, or set SPACETRADERS_ACCOUNT_TOKEN. Faction options: COSMIC,
+    GALACTIC, QUANTUM, DOMINION, ASTRO.
 
     Args:
         symbol: the agent call sign, 3–14 chars, alphanumeric/_/- (e.g. "PROTOTRADER").
-        faction: starting faction enum.
+        faction: starting faction enum. If omitted, uses the CONFIGURED Starting Faction
+            (Settings → SpaceTraders), then COSMIC. Omit on reset-recovery so a re-register
+            honors the operator's chosen faction — passing a literal default here is what
+            silently re-registered a COSMIC agent over a configured DOMINION one at a wipe (#57).
         account_token: your account bearer token (required to register).
     """
-    from .client import account_token as _config_account_token, register_agent
+    from .client import account_token as _config_account_token, faction as _config_faction, register_agent
     tok = (account_token or "").strip() or _config_account_token()
+    # Default to the CONFIGURED faction, never a hardcoded COSMIC: reset-recovery calls this
+    # WITHOUT a faction (the 4113 prompt says "re-register"), and a literal default there
+    # ignores the operator's Settings faction — the #57 race that clobbered a DOMINION switch.
+    faction = (faction or "").strip() or _config_faction()
     if not tok:
         return ("Error: registration needs an account token. Create an account at "
                 "spacetraders.io and paste its account token in the console "
