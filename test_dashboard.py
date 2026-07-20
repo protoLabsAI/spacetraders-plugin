@@ -73,6 +73,17 @@ def test_disarms_poll_on_first_seq_but_keeps_it_for_old_hosts():
     assert "pollTimer = setInterval(poll, 60000)" in PAGE_SRC
 
 
+def test_poll_guards_non_2xx_and_render_guards_missing_agent():
+    # A 401 (this view can't reach its agent — a proxied sister agent, an expired token)
+    # returns an ERROR body, not the dashboard shape. The poll loop must branch on res.ok,
+    # else render() dereferences d.agent (undefined) and throws 'a.symbol' — the crash the
+    # user saw as "dashboard offline — TypeError: … 'a.symbol'".
+    assert "if(!res.ok){" in PAGE_SRC
+    assert "dashboard unavailable — " in PAGE_SRC
+    # Defence in depth: a 2xx with an unexpected (agent-less) shape must not throw either.
+    assert "if(!d.agent){" in PAGE_SRC
+
+
 # ── v2.6 sections: markup present in the page template ──────────────────────────────
 
 def test_dense_header_strip_replaces_the_sparse_stats():
