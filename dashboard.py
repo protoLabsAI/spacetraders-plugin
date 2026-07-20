@@ -531,10 +531,20 @@ function renderMap(d){
 }
 async function poll(){
   try{
-    const d = await (await kit.apiFetch("/api/plugins/spacetraders/state")).json();
-    render(d);
+    const res = await kit.apiFetch("/api/plugins/spacetraders/state");
+    if(!res.ok){
+      // A non-2xx (e.g. 401 when this view can't reach its agent — a proxied sister agent,
+      // an expired token) returns an ERROR body, not the dashboard shape. Rendering it would
+      // dereference d.agent (undefined) and throw 'a.symbol'. Surface the status instead.
+      let detail = "HTTP " + res.status;
+      try{ const b = await res.json(); if(b && b.detail) detail = b.detail; }catch(_e){}
+      document.getElementById("body").innerHTML =
+        '<div class="pl-callout pl-callout--error"><div class="pl-callout__body">dashboard unavailable — '+esc(detail)+'</div></div>';
+    } else {
+      render(await res.json());
+    }
   }catch(e){ document.getElementById("body").innerHTML =
-    '<div class="pl-callout pl-callout--error"><div class="pl-callout__body">dashboard offline — '+e+'</div></div>'; }
+    '<div class="pl-callout pl-callout--error"><div class="pl-callout__body">dashboard offline — '+esc(String(e))+'</div></div>'; }
   document.getElementById("tick").textContent = "updated " + new Date().toLocaleTimeString();
 }
 function renderGate(d){
@@ -570,6 +580,12 @@ function render(d){
     body.innerHTML = '<div class="pl-callout pl-callout--error"><div class="pl-callout__body">'+
       (d.token? "API error: "+d.error : "No SpaceTraders token set. Add it in System → Settings → SpaceTraders.")+
       '</div></div>'; return;
+  }
+  if(!d.agent){
+    // Defence in depth: a 2xx with an unexpected shape (no agent) must not throw 'a.symbol'.
+    document.getElementById("who").textContent = "";
+    body.innerHTML = '<div class="pl-callout pl-callout--error"><div class="pl-callout__body">'+
+      'dashboard data incomplete — the response carried no agent.</div></div>'; return;
   }
   const a=d.agent, ap=d.autopilot;
   document.getElementById("who").textContent =
