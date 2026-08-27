@@ -44,7 +44,6 @@ def test_legacy_database_is_copied_once_without_overwriting_new_state(monkeypatc
     new.mkdir()
     monkeypatch.setattr(prices, "_legacy_db_paths", lambda: (old,))
 
-    monkeypatch.setattr(prices.time, "time", lambda: 100.0)
     monkeypatch.setattr(prices, "_store_dir", lambda: old.parent)
     prices.record_market("X1", "OLD", [_good("FUEL")])
 
