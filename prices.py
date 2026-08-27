@@ -1,55 +1,91 @@
-"""Market price memory — record scouted prices OVER TIME so supply-chain routing works.
+"""Market price memory — durable, instance-scoped observations for route planning.
 
-A market only shows live prices while a ship is parked there, so at any instant
-only ~1 market in a system is "lit". Supply-chain routing needs two markets lit at
-once (a good EXPORTED cheap at one + IMPORTED dear at another) — which almost never
-happens with a couple of roving probes. So we PERSIST every observation: each time
-a ship visits a market we record its prices (and its type/supply/tradeVolume), and the
-trade-route finder runs over the recorded map (built up as probes sweep), not just the
-one currently-lit market.
+A market only shows live prices while a ship is parked there, while supply-chain
+routing needs observations from several markets at once. Every observation therefore
+lives in this plugin's host-owned store and ages out naturally.
 
-Structured sqlite next to the knowledge store; survives the window, rebuilds
-naturally after a wipe (stale rows age out). Best-effort — never breaks the engine.
+SQLite connections are deliberately per-call. The fleet engine records from worker
+threads, so sharing one module-global connection recreates the FTS race fixed in
+protoAgent #1500. An in-process lock queues writes; SQLite's busy timeout covers any
+cross-process contention.
 """
 
 from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
-_CONN = None
+_WRITE_LOCK = threading.RLock()
 
 
-def _db_path() -> str:
-    for base in ("/sandbox/spacetraders", os.path.expanduser("~/.protoagent/spacetraders")):
-        try:
-            Path(base).mkdir(parents=True, exist_ok=True)
-            return str(Path(base) / "prices.db")
-        except OSError:
-            continue
-    return os.path.expanduser("~/.protoagent/spacetraders-prices.db")
+def _store_dir() -> Path:
+    # Lazy so the plugin's pure-domain modules remain importable in host-free tests.
+    from graph import sdk
+
+    return sdk.plugin_store(plugin_id="spacetraders")
 
 
-def _conn():
-    global _CONN
-    if _CONN is not None:
-        return _CONN
-    c = sqlite3.connect(_db_path(), check_same_thread=False)
-    # Migrate: older schema stored only buy/sell. The supply-chain finder needs the
-    # type/supply/volume fields, so if an old table exists, drop it — price data is
-    # ephemeral and rebuilds as probes scout. New rows carry the full shape.
-    cols = {r[1] for r in c.execute("PRAGMA table_info(prices)").fetchall()}
-    if cols and "type" not in cols:
-        c.execute("DROP TABLE prices")
-    c.execute("CREATE TABLE IF NOT EXISTS prices ("
-              "waypoint TEXT, good TEXT, system TEXT, type TEXT, supply TEXT, "
-              "volume INTEGER, buy INTEGER, sell INTEGER, ts REAL, "
-              "PRIMARY KEY (waypoint, good))")
-    c.commit()
-    _CONN = c
-    return c
+def _legacy_db_paths() -> tuple[Path, ...]:
+    """Locations used before protoAgent v0.148's plugin-store seam."""
+    return (
+        Path("/sandbox/spacetraders/prices.db"),
+        Path.home() / ".protoagent" / "spacetraders" / "prices.db",
+        Path.home() / ".protoagent" / "spacetraders-prices.db",
+    )
+
+
+def _migrate_legacy(target: Path) -> None:
+    """Copy the first legacy database once, never replacing new-store state.
+
+    SQLite's backup API includes committed WAL pages and produces a valid standalone
+    database. The temporary file is replaced into place only after backup succeeds.
+    """
+    if target.exists():
+        return
+    source = next((path for path in _legacy_db_paths() if path.is_file()), None)
+    if source is None:
+        return
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.migrating")
+    try:
+        with sqlite3.connect(source) as legacy, sqlite3.connect(temporary) as migrated:
+            legacy.backup(migrated)
+        if not target.exists():
+            temporary.replace(target)
+    except sqlite3.Error:
+        # A damaged legacy cache must not prevent a fresh store from rebuilding.
+        return
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _db_path() -> Path:
+    target = _store_dir() / "prices.db"
+    _migrate_legacy(target)
+    return target
+
+
+def _connect() -> sqlite3.Connection:
+    db = sqlite3.connect(_db_path())
+    # The WAL transition itself takes locks, so arm the wait before requesting it.
+    db.execute("PRAGMA busy_timeout=5000")
+    db.execute("PRAGMA journal_mode=WAL")
+    with _WRITE_LOCK:
+        # Older schema stored only buy/sell. Observations are ephemeral, so rebuild
+        # rather than guessing values for the newer supply-chain fields.
+        cols = {row[1] for row in db.execute("PRAGMA table_info(prices)").fetchall()}
+        if cols and "type" not in cols:
+            db.execute("DROP TABLE prices")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS prices ("
+            "waypoint TEXT, good TEXT, system TEXT, type TEXT, supply TEXT, "
+            "volume INTEGER, buy INTEGER, sell INTEGER, ts REAL, "
+            "PRIMARY KEY (waypoint, good))"
+        )
+        db.commit()
+    return db
 
 
 def record_market(system: str, waypoint: str, trade_goods: list) -> None:
@@ -57,67 +93,97 @@ def record_market(system: str, waypoint: str, trade_goods: list) -> None:
     if not trade_goods:
         return
     try:
-        c = _conn()
-        now = time.time()
-        for g in trade_goods:
-            bp, sp = g.get("purchasePrice"), g.get("sellPrice")
-            if bp is None or sp is None:
-                continue
-            c.execute("INSERT OR REPLACE INTO prices VALUES (?,?,?,?,?,?,?,?,?)",
-                      (waypoint, g["symbol"], system, g.get("type"), g.get("supply"),
-                       g.get("tradeVolume"), bp, sp, now))
-        c.commit()
-    except Exception:  # noqa: BLE001
+        with _WRITE_LOCK:
+            db = _connect()
+            try:
+                now = time.time()
+                for good in trade_goods:
+                    buy, sell = good.get("purchasePrice"), good.get("sellPrice")
+                    if buy is None or sell is None:
+                        continue
+                    db.execute(
+                        "INSERT OR REPLACE INTO prices VALUES (?,?,?,?,?,?,?,?,?)",
+                        (
+                            waypoint,
+                            good["symbol"],
+                            system,
+                            good.get("type"),
+                            good.get("supply"),
+                            good.get("tradeVolume"),
+                            buy,
+                            sell,
+                            now,
+                        ),
+                    )
+                db.commit()
+            finally:
+                db.close()
+    except Exception:  # noqa: BLE001 — price memory is best-effort
         pass
 
 
 def price_map(system: str, max_age: float = 3600.0) -> list[dict]:
-    """The recorded markets for a system as best_route input — latest prices per
-    waypoint, dropping observations older than ``max_age`` seconds (prices drift).
-    Each tradeGood carries the supply-chain shape (type/supply/tradeVolume)."""
+    """Latest recorded markets for ``system``, shaped as ``best_route`` input."""
     try:
-        c = _conn()
-        cutoff = time.time() - max_age
-        rows = c.execute(
-            "SELECT waypoint, good, type, supply, volume, buy, sell "
-            "FROM prices WHERE system=? AND ts>=?",
-            (system, cutoff)).fetchall()
-    except Exception:  # noqa: BLE001
+        db = _connect()
+        try:
+            cutoff = time.time() - max_age
+            rows = db.execute(
+                "SELECT waypoint, good, type, supply, volume, buy, sell "
+                "FROM prices WHERE system=? AND ts>=?",
+                (system, cutoff),
+            ).fetchall()
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001 — price memory is best-effort
         return []
-    by_wp: dict[str, list] = {}
-    for wp, good, gtype, supply, volume, buy, sell in rows:
-        by_wp.setdefault(wp, []).append({
-            "symbol": good, "type": gtype, "supply": supply,
-            "tradeVolume": volume, "purchasePrice": buy, "sellPrice": sell})
-    return [{"waypointSymbol": wp, "tradeGoods": tg} for wp, tg in by_wp.items()]
+    by_waypoint: dict[str, list] = {}
+    for waypoint, good, good_type, supply, volume, buy, sell in rows:
+        by_waypoint.setdefault(waypoint, []).append(
+            {
+                "symbol": good,
+                "type": good_type,
+                "supply": supply,
+                "tradeVolume": volume,
+                "purchasePrice": buy,
+                "sellPrice": sell,
+            }
+        )
+    return [{"waypointSymbol": waypoint, "tradeGoods": goods} for waypoint, goods in by_waypoint.items()]
 
 
 def stats(system: str) -> dict:
     """How much the price map has learned (for the dashboard / supervision)."""
     try:
-        c = _conn()
-        wps = c.execute("SELECT COUNT(DISTINCT waypoint) FROM prices WHERE system=?", (system,)).fetchone()[0]
-        obs = c.execute("SELECT COUNT(*) FROM prices WHERE system=?", (system,)).fetchone()[0]
-        return {"markets": wps, "observations": obs}
-    except Exception:  # noqa: BLE001
+        db = _connect()
+        try:
+            markets = db.execute(
+                "SELECT COUNT(DISTINCT waypoint) FROM prices WHERE system=?", (system,)
+            ).fetchone()[0]
+            observations = db.execute("SELECT COUNT(*) FROM prices WHERE system=?", (system,)).fetchone()[0]
+        finally:
+            db.close()
+        return {"markets": markets, "observations": observations}
+    except Exception:  # noqa: BLE001 — price memory is best-effort
         return {"markets": 0, "observations": 0}
 
 
 def prune(keep_system: str | None = None, max_age: float = 86_400.0) -> int:
-    """Tidy the shared price store: drop rows for OTHER systems (dead clutter from past
-    agents/draws — never queried, since price_map is system-keyed) and any row older than
-    ``max_age`` (default 1 day). Correctness doesn't depend on this — price_map already
-    filters by system + a 1-hour age cutoff — it just keeps the file from growing forever.
-    Call on a fresh start with the new agent's system. Best-effort; returns rows deleted."""
+    """Drop other systems and observations older than ``max_age``; return rows removed."""
     try:
-        c = _conn()
-        before = c.execute("SELECT COUNT(*) FROM prices").fetchone()[0]
-        cutoff = time.time() - max_age
-        if keep_system:
-            c.execute("DELETE FROM prices WHERE system != ? OR ts < ?", (keep_system, cutoff))
-        else:
-            c.execute("DELETE FROM prices WHERE ts < ?", (cutoff,))
-        c.commit()
-        return before - c.execute("SELECT COUNT(*) FROM prices").fetchone()[0]
-    except Exception:  # noqa: BLE001
+        with _WRITE_LOCK:
+            db = _connect()
+            try:
+                before = db.execute("SELECT COUNT(*) FROM prices").fetchone()[0]
+                cutoff = time.time() - max_age
+                if keep_system:
+                    db.execute("DELETE FROM prices WHERE system != ? OR ts < ?", (keep_system, cutoff))
+                else:
+                    db.execute("DELETE FROM prices WHERE ts < ?", (cutoff,))
+                db.commit()
+                after = db.execute("SELECT COUNT(*) FROM prices").fetchone()[0]
+                return before - after
+            finally:
+                db.close()
+    except Exception:  # noqa: BLE001 — price memory is best-effort
         return 0
