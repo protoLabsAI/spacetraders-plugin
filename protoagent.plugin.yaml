@@ -1,6 +1,6 @@
 id: spacetraders
 name: SpaceTraders
-version: 2.9.6
+version: 2.9.7
 description: >-
   Play the live SpaceTraders v2 API (https://spacetraders.io) — a persistent,
   shared galactic economy. A FULL-BUNDLE plugin (ADR 0027): 30 fleet/market/mining/
@@ -31,8 +31,7 @@ emits:
 subscribes:
   - spacetraders.window_closed
   - spacetraders.reset_recovered
-min_protoagent_version: "0.78.0"   # v1.8.0 tripwires need sdk.create_watch +
-                                   # register_watch_hook (ADR 0067, host PR #1507)
+min_protoagent_version: "0.148.0"  # sdk.plugin_store; also covers the earlier watch seams
 requires_pip: []                   # pure Python over httpx (a core dependency)
 enabled: true
 requires_env: []
