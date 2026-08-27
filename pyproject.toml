@@ -1,0 +1,8 @@
+[tool.ruff]
+target-version = "py39"
+
+[tool.ruff.lint]
+# Ruff 0.16 broadened its implicit default rule set. Keep the repository's
+# established gate explicit so unpinned tooling upgrades cannot silently turn
+# on unrelated rule families across the legacy codebase.
+select = ["E4", "E7", "E9", "F"]
