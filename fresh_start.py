@@ -4,12 +4,13 @@
     register a fresh agent  →  seed the durable lessons  →  kick the growth engine
 
 so spinning up a new account (or recovering after the weekly universe wipe) is a
-single step. Needs the SpaceTraders ACCOUNT token (config/secrets.yaml
-``spacetraders.account_token`` or the SPACETRADERS_ACCOUNT_TOKEN env var) to register,
+single step. Needs the SpaceTraders ACCOUNT token (the
+SPACETRADERS_ACCOUNT_TOKEN env var) to register,
 and — for the kick — the server running on 127.0.0.1:7870.
 
-    PYTHONPATH=. python config/plugins/spacetraders/fresh_start.py <CALLSIGN> [FACTION]
-    PYTHONPATH=. python config/plugins/spacetraders/fresh_start.py     # reuse saved token, just seed + kick
+    # from a protoAgent checkout, default instance, git-URL install
+    PYTHONPATH=src:. uv run python ~/.protoagent/default/plugins/spacetraders/fresh_start.py <CALLSIGN> [FACTION]
+    PYTHONPATH=src:. uv run python ~/.protoagent/default/plugins/spacetraders/fresh_start.py     # reuse saved token, just seed + kick
 """
 
 # `-> str | None` below is evaluated at def time — without this the script dies at

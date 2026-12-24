@@ -6,7 +6,9 @@ These are game mechanics that survive a universe wipe — the agent recalls them
 Per-reset state (waypoints, prices, contract ids) is NOT seeded here — the agent
 re-scans that live each session. Re-run this after a wipe (it's idempotent).
 
-    PYTHONPATH=. python plugins/spacetraders/seed_kb.py [--db PATH]
+    # from a protoAgent checkout, default instance, git-URL install
+    PYTHONPATH=src:. uv run python ~/.protoagent/default/plugins/spacetraders/seed_kb.py \
+      --db ~/.protoagent/default/knowledge/agent.db
 
 Human-readable lessons: plugins/spacetraders/LESSONS.md (same content).
 """

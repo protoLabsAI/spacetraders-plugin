@@ -3,7 +3,7 @@ name: SpaceTraders
 version: 2.9.7
 description: >-
   Play the live SpaceTraders v2 API (https://spacetraders.io) — a persistent,
-  shared galactic economy. A FULL-BUNDLE plugin (ADR 0027): 30 fleet/market/mining/
+  shared galactic economy. A FULL-BUNDLE plugin (ADR 0027): 46 fleet/market/mining/
   contract tools, a navigator/trader/miner/fleet-commander crew, a background fleet
   autopilot, the procurement-run / mining-run / fleet-bootstrap workflows, gameplay
   skills, a console Fleet dashboard, and a seedable lessons KB. Set your token in
