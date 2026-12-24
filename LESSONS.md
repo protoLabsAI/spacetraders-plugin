@@ -10,7 +10,9 @@ the agent re-scans that live each session.
 Re-seed after a wipe (idempotent):
 
 ```sh
-PYTHONPATH=. python plugins/spacetraders/seed_kb.py        # → ~/.protoagent/knowledge/agent.db
+# from a protoAgent checkout, default instance, git-URL install
+PYTHONPATH=src:. uv run python ~/.protoagent/default/plugins/spacetraders/seed_kb.py \
+  --db ~/.protoagent/default/knowledge/agent.db
 ```
 
 ## The lessons (headings: `spacetraders:<topic>`, domain `fact`)

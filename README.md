@@ -9,15 +9,10 @@ hands-off: contracts seed it, trade compounds it, scouting informs it, guards pr
 This is a **full-bundle plugin** (ADR 0027): one directory contributes the whole
 extension set, all auto-discovered.
 
-> **Just want to run it?** [**protoTrader-in-space**](https://github.com/protoLabsAI/protoTrader-in-space)
-> is a ready-to-run reference agent that consumes this plugin — `git clone`, `plugin sync`,
-> drop in a token, `python -m server`, and watch an autonomous fleet commander play.
-> Spin-up-and-go.
-
 | Contribution | What |
 |---|---|
-| **Tools** (38) | register, agent/fleet status, fuel-aware `st_travel`, markets, `st_trade_routes`, contracts, mining, buy/sell, shipyard, the background **growth engine** (`st_autopilot_start`/`stop`/`status`), and the **control surface** — `st_report` (telemetry), `st_strategy` (doctrine), `st_tune` (knobs), `st_assign` (per-ship pins) |
-| **Subagents** (5) | `navigator`, `trader`, `miner`, `fleet-commander`, `strategist` (the OODA brain) |
+| **Tools** (46) | register, agent/fleet status, fuel-aware `st_travel`, markets, `st_trade_routes`, contracts, mining, buy/sell, shipyard, the background **growth engine** (`st_autopilot_start`/`stop`/`status`), and the **control surface** — `st_report` (telemetry), `st_strategy` (doctrine), `st_tune` (knobs), `st_assign` (per-ship pins) |
+| **Subagents** (6) | `navigator`, `trader`, `miner`, `fleet-commander`, `strategist` (the OODA brain), `explorer` (charts the system for `st_explore`) |
 | **Workflows** | `procurement-run`, `mining-run`, `fleet-bootstrap` (`workflows/`) |
 | **Skills** | `manage-the-fleet` (the OODA strategist loop), `maximize-credits-per-hour`, `play-spacetraders`, `run-a-procurement-contract` (`skills/`) |
 | **Console view** (ADR 0026) | a **Fleet** rail dashboard — a dense header strip (treasury · autopilot · strategy · ships · **net worth**), ships + live ETAs, contracts, the **jump-gate construction card** (per-material progress bars + the funding rung's armed state; connections once built), the **tripwire panel** (the live `st-*` watch suite), the **decision log** tail with relative timestamps, the **galaxy leaderboard standing**, the **wipe countdown**, and the agent's **learned routes** |
@@ -47,9 +42,10 @@ python -m server plugin install https://github.com/protoLabsAI/spacetraders-plug
 #   plugins: { enabled: [spacetraders] }   in your config
 ```
 
-Or drop this directory into your protoAgent's `plugins/`. No core edits.
-Needs **protoAgent ≥ 0.40.0** (the `graph.sdk` engine helpers — `supervise`,
-`Knobs`, telemetry; the manifest's `min_protoagent_version` gates older hosts).
+Or in the console: **Settings → Plugins**. Or drop this directory into your
+protoAgent's `plugins/`. No core edits.
+Needs **protoAgent ≥ 0.148.0** (the manifest's `min_protoagent_version` gates
+older hosts).
 Pure Python over `httpx` (a core dep) — no extra `pip install`.
 
 ## Set up
@@ -57,15 +53,29 @@ Pure Python over `httpx` (a core dep) — no extra `pip install`.
 1. Get a SpaceTraders **account token** at <https://spacetraders.io>.
 2. In the console: **System → Settings → SpaceTraders** — paste the **agent token**
    (or the account token + call sign to register a new agent).
-3. *(Optional)* seed the durable lessons so the agent recalls them:
-   `PYTHONPATH=. python plugins/spacetraders/seed_kb.py`
+3. *(Optional)* seed the durable lessons so the agent recalls them. Run this from
+   your protoAgent checkout:
+
+   ```sh
+   PYTHONPATH=src:. uv run python ~/.protoagent/default/plugins/spacetraders/seed_kb.py \
+     --db ~/.protoagent/default/knowledge/agent.db
+   ```
+
+   These paths are for a git-URL install on the default instance. A named instance
+   uses `~/.protoagent/<instance>/` instead of `~/.protoagent/default/`. If you
+   copied the plugin into the checkout, the script is at
+   `plugins/spacetraders/seed_kb.py`.
 4. Tell the agent: *"grow the treasury"* — it runs the growth engine in the
    background and supervises. Watch it on the **Fleet** dashboard.
 
-**One-command fresh start / post-wipe recovery** — register → seed → kick the engine:
+**One-command fresh start / post-wipe recovery** — register → seed → kick the engine.
+Run it from your protoAgent checkout, with the server running on port 7870. Set
+your account token in the environment: the script does not read the token you
+saved in Settings.
 
 ```sh
-PYTHONPATH=. python plugins/spacetraders/fresh_start.py <CALLSIGN> [FACTION]
+export SPACETRADERS_ACCOUNT_TOKEN=<your account token>
+PYTHONPATH=src:. uv run python ~/.protoagent/default/plugins/spacetraders/fresh_start.py <CALLSIGN> [FACTION]
 ```
 
 ## How it plays — the zero-to-million growth engine
